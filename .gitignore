@@ -1,12 +1,72 @@
 # Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+dist/
+build/
 
-# Secrets
+# Environment and secrets
 .env
 .env.*
+!.env.example
+*.pem
+*.key
 
-# Tests
+# Data
+data/
+*.parquet
+*.sqlite
+*.db
+
+# Machine Learning
+models/
+artifacts/
+mlruns/
+checkpoints/
+
+# Spark
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Logs
+logs/
+*.log
+
+# Testing
 .pytest_cache/
 .coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# AWS credentials
+.aws/
+credentials
+credentials.json
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json

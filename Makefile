@@ -1,0 +1,29 @@
+
+PYTHON := .venv/bin/python
+RUFF := .venv/bin/ruff
+
+.PHONY: install run test coverage lint format check
+
+install:
+	$(PYTHON) -m pip install -r services/api/requirements.txt
+	$(PYTHON) -m pip install -r requirements-dev.txt
+
+run:
+	$(PYTHON) -m uvicorn services.api.app.main:app --host 127.0.0.1 --port 8000 --reload
+
+test:
+	$(PYTHON) -m pytest
+
+coverage:
+	$(PYTHON) -m pytest --cov=services.api --cov-report=term-missing
+
+lint:
+	$(RUFF) check .
+
+format:
+	$(RUFF) format .
+
+check:
+	$(RUFF) check .
+	$(RUFF) format --check .
+	$(PYTHON) -m pytest
