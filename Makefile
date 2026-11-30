@@ -27,3 +27,27 @@ check:
 	$(RUFF) check .
 	$(RUFF) format --check .
 	$(PYTHON) -m pytest
+
+
+.PHONY: docker-build up down logs ps stats restart
+
+docker-build:
+	docker compose build
+
+up:
+	docker compose up -d --build
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f
+
+ps:
+	docker compose ps
+
+stats:
+	docker stats --no-stream
+
+restart:
+	docker compose restart
