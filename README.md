@@ -26,7 +26,7 @@ It combines distributed data processing, machine learning, large language models
 |---|---|
 | Backend | Python, FastAPI, Pydantic |
 | Data Engineering | Apache Spark, PySpark, Parquet |
-| Data Storage | PostgreSQL, MinIO, Amazon S3 |
+| Data Storage | PostgreSQL, Silo , Amazon S3 |
 | Machine Learning | Scikit-learn, PySpark ML |
 | Generative AI | LLMs, RAG, Amazon Bedrock |
 | Cloud Computing | AWS Lambda, EC2, ECS, ECR, EMR, Glue |
@@ -47,7 +47,7 @@ IndustriaScope follows a hybrid, Local First and Cloud Ready architecture.
 
 - Containerized FastAPI backend
 - PostgreSQL database
-- MinIO object storage for development and testing
+- Silo (S3-compatible object storage) object storage for development and testing
 - Apache Spark processing
 - Machine learning experimentation
 
@@ -107,6 +107,58 @@ industriascope/
 └── README.md
 ```
 
+## Containerized Infrastructure
+
+The local infrastructure consists of:
+
+- FastAPI REST API
+- PostgreSQL 16
+- Silo S3-compatible object storage
+- Automated storage initialization service
+
+### Start the Infrastructure
+
+```bash
+cp .env.example .env
+```
+
+Configure local credentials in `.env` before starting the services.
+
+```bash
+make up
+make ps
+```
+
+### Service Endpoints
+
+| Service | Endpoint |
+|---|---|
+| FastAPI | http://localhost:8000 |
+| Swagger UI | http://localhost:8000/docs |
+| Liveness | http://localhost:8000/health |
+| Readiness | http://localhost:8000/ready |
+| PostgreSQL | localhost:5432 |
+| S3 API | http://localhost:9000 |
+| Storage Console | http://localhost:9001 |
+
+### Health and Readiness
+
+The `/health` endpoint verifies application liveness independently of external services.
+
+The `/ready` endpoint verifies PostgreSQL connectivity and access to the Bronze, Silver and Gold object storage buckets.
+
+It returns HTTP 503 when a required dependency is unavailable.
+
+### Stop the Infrastructure
+
+```bash
+make down
+```
+
+Persistent Docker volumes preserve database and object storage data.
+
+Avoid using `docker compose down -v` unless permanent deletion of local data is intended.
+
 ## Local Development
 
 ### Requirements
@@ -164,6 +216,7 @@ Once the API is running:
 - Swagger UI: http://localhost:8000/docs
 - ReDoc: http://localhost:8000/redoc
 - Health endpoint: http://localhost:8000/health
+
 
 ## Development Status
 

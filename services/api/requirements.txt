@@ -1,2 +1,4 @@
 fastapi[standard]==0.165.0
 pydantic-settings==2.16.3
+psycopg[binary]==3.3.9
+boto3==1.44.15
