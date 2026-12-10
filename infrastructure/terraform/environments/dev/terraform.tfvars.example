@@ -1,0 +1,3 @@
+aws_region    = "eu-north-1"
+environment   = "dev"
+bucket_suffix = "replace-me"

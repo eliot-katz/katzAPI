@@ -2,88 +2,113 @@
 
 **Industrial & Geopolitical Intelligence Platform**
 
-## Overview
+IndustriaScope is an end-to-end data engineering and AI platform that collects, processes and analyzes public industrial, economic and geopolitical data. It turns heterogeneous sources into actionable intelligence: emerging geopolitical risks, industrial disruptions, supply chain vulnerabilities and strategic trends.
 
-IndustriaScope is an end-to-end data engineering and artificial intelligence platform designed to collect, process and analyze industrial, economic and geopolitical data from public sources.
+The project combines distributed data processing, machine learning, large language models, REST APIs and cloud computing in a modular, containerized architecture.
 
-The project aims to transform heterogeneous information into actionable intelligence, helping identify emerging geopolitical risks, industrial disruptions, supply chain vulnerabilities and strategic trends.
-
-It combines distributed data processing, machine learning, large language models, REST APIs and cloud computing within a modular and containerized architecture.
+> **Status:** early development (milestone M0). The REST API, the containerized local infrastructure and the AWS storage foundation are in place. Ingestion, processing and ML components are not implemented yet.
 
 ## Objectives
 
 - Automate the collection of public geopolitical and industrial data.
-- Build a scalable data lake using a Bronze, Silver and Gold architecture.
-- Process and enrich large datasets using Apache Spark.
-- Detect emerging trends, anomalies and potential industrial risks using machine learning.
-- Generate evidence-based insights using LLMs and Retrieval-Augmented Generation (RAG).
+- Build a scalable data lake using a Bronze / Silver / Gold architecture.
+- Process and enrich large datasets with Apache Spark.
+- Detect trends, anomalies and potential industrial risks with machine learning.
+- Generate evidence-based insights with LLMs and Retrieval-Augmented Generation (RAG).
 - Expose structured intelligence through a REST API.
-- Deploy and operate cloud components using Amazon Web Services.
+- Deploy and operate cloud components on Amazon Web Services.
 
 ## Technology Stack
 
 | Domain | Technologies |
 |---|---|
 | Backend | Python, FastAPI, Pydantic |
-| Data Engineering | Apache Spark, PySpark, Parquet |
-| Data Storage | PostgreSQL, Silo , Amazon S3 |
-| Machine Learning | Scikit-learn, PySpark ML |
+| Data engineering | Apache Spark, PySpark, Parquet |
+| Data storage | PostgreSQL, Silo (local), Amazon S3 |
+| Machine learning | Scikit-learn, PySpark ML |
 | Generative AI | LLMs, RAG, Amazon Bedrock |
-| Cloud Computing | AWS Lambda, EC2, ECS, ECR, EMR, Glue |
+| Cloud | AWS (S3, IAM Identity Center today; Lambda, ECS, ECR, EMR, Glue planned) |
 | Containerization | Docker, Docker Compose |
-| Infrastructure as Code | Terraform |
+| Infrastructure as code | Terraform |
 | Testing | Pytest, Pytest-cov |
-| Code Quality | Ruff |
+| Code quality | Ruff |
 | CI/CD | GitHub Actions |
 | Monitoring | AWS CloudWatch |
 
-The technology stack represents the target architecture. Components are introduced progressively throughout the development lifecycle.
+This table describes the target architecture. Components are introduced progressively, milestone by milestone.
 
 ## Architecture
 
-IndustriaScope follows a hybrid, Local First and Cloud Ready architecture.
+IndustriaScope is **local-first and cloud-ready**. Everything runs locally in Docker for development and testing, and Amazon S3 can replace the local object storage without changing application code.
 
-### Local Infrastructure
+```mermaid
+flowchart LR
+    API[FastAPI / Python] --> PG[(Local PostgreSQL)]
+    API --> B[Boto3 storage interface]
+    B --> L[(Local Silo)]
+    B --> S[(Amazon S3)]
+    IAM[IAM Identity Center] --> B
+    TF[Terraform] --> S
+```
+
+### Data lake layers
+
+| Layer | Content | Format |
+|---|---|---|
+| Bronze | Original source files, unchanged | Source format |
+| Silver | Cleaned and normalized data | Parquet |
+| Gold | Analytical outputs and features | Parquet |
+
+### Local infrastructure
 
 - Containerized FastAPI backend
-- PostgreSQL database
-- Silo (S3-compatible object storage) object storage for development and testing
-- Apache Spark processing
-- Machine learning experimentation
+- PostgreSQL 16
+- Silo, S3-compatible object storage for development and testing
+- Automated bucket initialization service
+- Apache Spark processing and ML experimentation (planned)
 
-### AWS Infrastructure
+### AWS cloud foundation (M0.3)
 
-- Amazon S3 data lake
-- Automated data ingestion using AWS Lambda and EventBridge
-- On-demand distributed computing using EC2 and EMR
-- Container registry and deployment using ECR and ECS
-- Generative AI experimentation using Amazon Bedrock
-- Monitoring and cost management
+- **Storage backend switch:** `STORAGE_BACKEND=local` (default) uses Silo; `STORAGE_BACKEND=aws` uses Amazon S3 through the standard AWS credential chain.
+- **Authentication:** temporary credentials from IAM Identity Center (SSO). No access keys are stored in the project.
+- **Least privilege:** a developer role can read and write objects in the three data lake buckets only. Provisioning uses a separate admin profile.
+- **Infrastructure as code:** the S3 buckets are managed with Terraform.
+- **Region:** Europe (Stockholm), `eu-north-1`. The organization restricts the allowed regions.
+- **Budget:** USD 15 per month. Budget alerts warn but do not cap spending.
 
-The cloud infrastructure is designed around a target operating budget of approximately $15 per month.
+Documentation:
+
+- [AWS setup and operations](docs/aws/setup.md)
+- [Security and IAM](docs/aws/security.md)
+- [Cost management](docs/aws/cost-management.md)
+- [Terraform infrastructure](docs/aws/terraform.md)
+- [ADR-003: Hybrid AWS storage](docs/decisions/003-hybrid-aws-storage.md)
+
+Never commit credentials or Terraform state.
 
 ## Data Sources
 
-Planned public data sources include:
+Planned public sources:
 
-- GDELT Project — Global events and news intelligence
-- Eurostat — European economic and industrial statistics
-- World Bank Open Data — Economic and development indicators
-- UN Comtrade — International trade statistics
+- [GDELT Project](https://www.gdeltproject.org/): global events and news
+- [Eurostat](https://ec.europa.eu/eurostat): European economic and industrial statistics
+- [World Bank Open Data](https://data.worldbank.org/): economic and development indicators
+- [UN Comtrade](https://comtradeplus.un.org/): international trade statistics
 
-Additional sources will be evaluated according to their relevance, availability, reliability and licensing conditions.
+Further sources will be evaluated for relevance, availability, reliability and licensing.
 
-## Project Roadmap
+## Roadmap
 
-- [x] M0 — Software initialization
-- [ ] M0 — Containerized infrastructure and AWS configuration
-- [ ] M1 — Automated data ingestion
-- [ ] M2 — Spark data engineering
-- [ ] M3 — REST API and data access
-- [ ] M4 — Machine learning and anomaly detection
-- [ ] M5 — Industrial and geopolitical risk analysis
-- [ ] M6 — LLM integration and RAG
-- [ ] M7 — Cloud deployment and industrialization
+- [x] M0.1: Software initialization
+- [x] M0.2: Containerized local infrastructure
+- [ ] M0.3: AWS cloud foundation (implemented; pending final review and CI)
+- [ ] M1: Automated data ingestion
+- [ ] M2: Spark data engineering
+- [ ] M3: REST API and data access
+- [ ] M4: Machine learning and anomaly detection
+- [ ] M5: Industrial and geopolitical risk analysis
+- [ ] M6: LLM integration and RAG
+- [ ] M7: Cloud deployment and industrialization
 
 ## Repository Structure
 
@@ -96,9 +121,12 @@ industriascope/
 │   ├── machine_learning/
 │   └── intelligence/
 ├── infrastructure/
+│   └── terraform/
 ├── pipelines/
 ├── shared/
 ├── tests/
+│   ├── unit/
+│   └── integration/
 ├── docs/
 ├── scripts/
 ├── notebooks/
@@ -107,68 +135,44 @@ industriascope/
 └── README.md
 ```
 
-## Containerized Infrastructure
-
-The local infrastructure consists of:
-
-- FastAPI REST API
-- PostgreSQL 16
-- Silo S3-compatible object storage
-- Automated storage initialization service
-
-### Start the Infrastructure
-
-```bash
-cp .env.example .env
-```
-
-Configure local credentials in `.env` before starting the services.
-
-```bash
-make up
-make ps
-```
-
-### Service Endpoints
-
-| Service | Endpoint |
-|---|---|
-| FastAPI | http://localhost:8000 |
-| Swagger UI | http://localhost:8000/docs |
-| Liveness | http://localhost:8000/health |
-| Readiness | http://localhost:8000/ready |
-| PostgreSQL | localhost:5432 |
-| S3 API | http://localhost:9000 |
-| Storage Console | http://localhost:9001 |
-
-### Health and Readiness
-
-The `/health` endpoint verifies application liveness independently of external services.
-
-The `/ready` endpoint verifies PostgreSQL connectivity and access to the Bronze, Silver and Gold object storage buckets.
-
-It returns HTTP 503 when a required dependency is unavailable.
-
-### Stop the Infrastructure
-
-```bash
-make down
-```
-
-Persistent Docker volumes preserve database and object storage data.
-
-Avoid using `docker compose down -v` unless permanent deletion of local data is intended.
-
-## Local Development
+## Quick Start (local)
 
 ### Requirements
 
 - Python 3.11+
 - Git
-- Docker
-- Docker Compose
+- Docker and Docker Compose
 
-### Environment Setup
+### Start the infrastructure
+
+```bash
+cp .env.example .env     # then set local credentials in .env
+make up
+make ps
+```
+
+| Service | Endpoint |
+|---|---|
+| FastAPI | http://localhost:8000 |
+| Swagger UI | http://localhost:8000/docs |
+| ReDoc | http://localhost:8000/redoc |
+| Liveness | http://localhost:8000/health |
+| Readiness | http://localhost:8000/ready |
+| PostgreSQL | localhost:5432 |
+| S3 API (Silo) | http://localhost:9000 |
+| Storage console | http://localhost:9001 |
+
+`/health` checks that the application is alive, independently of external services. `/ready` checks PostgreSQL connectivity and access to the Bronze, Silver and Gold buckets, and returns HTTP 503 when a required dependency is unavailable. A successful readiness check does not prove write permissions or data integrity.
+
+### Stop the infrastructure
+
+```bash
+make down
+```
+
+Docker volumes keep the database and object storage data. Avoid `docker compose down -v` unless you intend to delete local data permanently.
+
+## Local Development
 
 ```bash
 python3 -m venv .venv
@@ -181,33 +185,43 @@ pip install -r requirements-dev.txt
 cp .env.example .env
 ```
 
-### Start the API
+Run the API on the host (with PostgreSQL and Silo running in Docker):
 
 ```bash
-python -m uvicorn services.api.app.main:app \
-    --host 127.0.0.1 \
-    --port 8000 \
-    --reload
+POSTGRES_HOST=localhost make run
 ```
 
-### Run Tests
+### Quality checks
 
 ```bash
-python -m pytest
+make check       # ruff lint, format check, unit tests
+make coverage    # unit tests with coverage report
 ```
 
-### Code Coverage
+Unit tests mock Boto3 and never contact AWS. Tests that run against the real AWS account carry the `aws` marker and are excluded by default:
 
 ```bash
-python -m pytest --cov=services.api --cov-report=term-missing
+aws sso login --profile industriascope
+S3_REGION=eu-north-1 pytest -m aws tests/integration -v
 ```
 
-### Code Quality
+### Using Amazon S3 instead of Silo
+
+After configuring the AWS profiles as described in [docs/aws/setup.md](docs/aws/setup.md):
 
 ```bash
-ruff check .
-ruff format --check .
+export AWS_PROFILE=industriascope
+export S3_REGION=eu-north-1
+export STORAGE_BACKEND=aws
+export S3_ENDPOINT_URL=
+export S3_BUCKET_BRONZE=industriascope-dev-bronze-<SUFFIX>
+export S3_BUCKET_SILVER=industriascope-dev-silver-<SUFFIX>
+export S3_BUCKET_GOLD=industriascope-dev-gold-<SUFFIX>
+
+POSTGRES_HOST=localhost make run
 ```
+
+Unset these variables before returning to local Compose, since shell variables override Compose interpolation.
 
 ## API Documentation
 
@@ -215,11 +229,11 @@ Once the API is running:
 
 - Swagger UI: http://localhost:8000/docs
 - ReDoc: http://localhost:8000/redoc
-- Health endpoint: http://localhost:8000/health
+- Liveness: http://localhost:8000/health
+- Readiness: http://localhost:8000/ready
 
+## Contributing workflow
 
-## Development Status
-
-Early development — M0.
-
-The initial REST API and automated testing infrastructure are operational. The containerized data infrastructure and AWS integration are under development.
+- One branch per milestone or feature (for example `feat/aws-cloud-foundation`).
+- Run `make check` and `make coverage` before committing.
+- Review staged files for secrets, push, open a pull request and wait for CI before merging.

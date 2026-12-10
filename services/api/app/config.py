@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,7 +23,8 @@ class Settings(BaseSettings):
     s3_endpoint_url: str | None = "http://localhost:9000"
     s3_access_key: SecretStr = SecretStr("")
     s3_secret_key: SecretStr = SecretStr("")
-    s3_region: str = "eu-west-3"
+    s3_region: str = "eu-north-1"
+    storage_backend: Literal["local", "aws"] = "local"
 
     # Data Lake
     s3_bucket_bronze: str = "bronze"
