@@ -15,7 +15,11 @@ test:
 	$(PYTHON) -m pytest
 
 coverage:
-	$(PYTHON) -m pytest --cov=services.api --cov-report=term-missing
+	$(PYTHON) -m pytest \
+		--cov=services \
+		--cov=shared \
+		--cov=services.api \
+		--cov-report=term-missing
 
 lint:
 	$(RUFF) check .

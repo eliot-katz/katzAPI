@@ -38,5 +38,7 @@ jobs:
       - name: Run unit tests
         run: |
           python -m pytest \
+            --cov=services \
+            --cov=shared \
             --cov=services.api \
             --cov-report=term-missing
