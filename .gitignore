@@ -13,6 +13,7 @@ build/
 !.env.example
 *.pem
 *.key
+secrets/
 
 # Data
 data/
@@ -66,6 +67,7 @@ credentials.json
 *.tfvars
 *.tfvars.json
 crash.log
+crash.*.log
 override.tf
 override.tf.json
 *_override.tf

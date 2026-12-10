@@ -14,4 +14,7 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-v --strict-markers"
+addopts = "-v --strict-markers -m 'not aws'"
+markers = [
+    "aws: tests contre le vrai AWS (nécessite aws sso login)",
+]
