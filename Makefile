@@ -7,6 +7,7 @@ RUFF := .venv/bin/ruff
 install:
 	$(PYTHON) -m pip install -r services/api/requirements.txt
 	$(PYTHON) -m pip install -r requirements-dev.txt
+	$(PYTHON) -m pip install -r services/ingestion/requirements.txt
 
 run:
 	$(PYTHON) -m uvicorn services.api.app.main:app --host 127.0.0.1 --port 8000 --reload
@@ -55,3 +56,8 @@ stats:
 
 restart:
 	docker compose restart
+
+.PHONY: ingest
+
+ingest:
+	$(PYTHON) -m services.ingestion.main

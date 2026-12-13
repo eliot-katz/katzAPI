@@ -1,0 +1,32 @@
+class IngestionError(Exception):
+    """Base exception for ingestion failures."""
+
+
+class DiscoveryError(IngestionError):
+    """Unable to discover source files."""
+
+
+class ManifestParseError(DiscoveryError):
+    """Invalid source manifest."""
+
+
+class DownloadError(IngestionError):
+    """Unable to download a source file."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        http_status: int | None = None,
+    ):
+        super().__init__(message)
+        self.retryable = retryable
+        self.http_status = http_status
+
+
+class IntegrityError(DownloadError):
+    """Downloaded file failed integrity validation."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=True)

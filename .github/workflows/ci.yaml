@@ -28,6 +28,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r services/api/requirements.txt
           pip install -r requirements-dev.txt
+          pip install -r services/ingestion/requirements.txt
 
       - name: Check code quality
         run: ruff check .
