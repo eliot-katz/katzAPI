@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +26,20 @@ class IngestionSettings(BaseSettings):
         default=500 * 1024**2,
         gt=0,
     )
+
+    storage_backend: Literal["local", "aws"] = "local"
+
+    s3_endpoint_url: str = "http://localhost:9000"
+    s3_region: str = "eu-west-3"
+
+    s3_access_key: SecretStr = SecretStr("")
+    s3_secret_key: SecretStr = SecretStr("")
+
+    s3_bucket_bronze: str = "bronze"
+
+    aws_profile: str | None = None
+
+    delete_after_upload: bool = True
 
     download_directory: Path = Path("data/downloads/gdelt")
 

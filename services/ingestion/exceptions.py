@@ -25,6 +25,14 @@ class DownloadError(IngestionError):
         self.http_status = http_status
 
 
+class StorageError(IngestionError):
+    """Object storage operation failed."""
+
+
+class StorageConflictError(StorageError):
+    """An existing object conflicts with source metadata."""
+
+
 class IntegrityError(DownloadError):
     """Downloaded file failed integrity validation."""
 
