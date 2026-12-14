@@ -13,13 +13,15 @@ from shared.contracts.persistence import (
 
 
 def test_attempt_claim():
+    started_at = datetime.now(UTC)
     claim = AttemptClaim(
         attempt_id=1,
         attempt_number=1,
         file_id="gdelt:events:20261214100000",
         target_id="local-bronze",
         run_id=uuid4(),
-        started_at=datetime.now(UTC),
+        started_at=started_at,
+        lease_expires_at=started_at + timedelta(minutes=15),
     )
 
     assert claim.attempt_id == 1
@@ -132,4 +134,51 @@ def test_success_cannot_contain_error():
         AttemptCompletion(
             outcome=AttemptOutcome.STORED,
             error_code="UnexpectedError",
+        )
+
+
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_invalid_lease_expiration(offset):
+    started_at = datetime.now(UTC)
+
+    with pytest.raises(ValidationError):
+        AttemptClaim(
+            attempt_id=1,
+            attempt_number=1,
+            file_id="test-file",
+            target_id="test-target",
+            run_id=uuid4(),
+            started_at=started_at,
+            lease_expires_at=started_at + timedelta(seconds=offset),
+        )
+
+
+def test_naive_lease_expiration():
+    started_at = datetime.now(UTC)
+
+    lease_expires_at = (started_at + timedelta(minutes=15)).replace(tzinfo=None)
+
+    with pytest.raises(ValidationError):
+        AttemptClaim(
+            attempt_id=1,
+            attempt_number=1,
+            file_id="test-file",
+            target_id="test-target",
+            run_id=uuid4(),
+            started_at=started_at,
+            lease_expires_at=lease_expires_at,
+        )
+
+
+def test_abandoned_is_not_worker_completion():
+    with pytest.raises(
+        ValidationError,
+        match="Abandoned attempts must be finalized by lease recovery",
+    ):
+        AttemptCompletion(
+            outcome=AttemptOutcome.ABANDONED,
+            retryable=True,
+            next_retry_at=datetime.now(UTC) + timedelta(seconds=30),
+            error_code="LEASE_EXPIRED",
+            error_message="Ingestion lease expired",
         )

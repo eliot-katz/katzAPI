@@ -130,6 +130,14 @@ class PostgresIngestionRepository(IngestionRepository):
                         = EXCLUDED.storage_bucket
                     AND ingestion.files.source_url
                         = EXCLUDED.source_url
+                    AND ingestion.files.source
+                        = EXCLUDED.source
+                    AND ingestion.files.dataset
+                        = EXCLUDED.dataset
+                    AND ingestion.files.publication_timestamp
+                        = EXCLUDED.publication_timestamp
+                    AND ingestion.files.filename
+                        = EXCLUDED.filename
                 RETURNING file_id
                 """,
                 (
@@ -256,9 +264,11 @@ class PostgresIngestionRepository(IngestionRepository):
                 SET
                     status = 'in_progress',
                     attempt_count = attempt_count + 1,
-                    last_attempt_at = NOW(),
-                    updated_at = NOW(),
-                    next_retry_at = NULL
+                    last_attempt_at = clock_timestamp(),
+                    updated_at = clock_timestamp(),
+                    next_retry_at = NULL,
+                    lease_expires_at = clock_timestamp()
+                        + (%s * INTERVAL '1 second')
                 WHERE file_id = %s
                     AND target_id = %s
                     AND source = %s
@@ -266,18 +276,23 @@ class PostgresIngestionRepository(IngestionRepository):
                         status = 'discovered'
                         OR (
                             status = 'retry_pending'
-                            AND next_retry_at <= NOW()
+                            AND next_retry_at <= clock_timestamp()
                         )
                     )
-                RETURNING attempt_count
+                RETURNING attempt_count, lease_expires_at
                 """,
-                (file_id, target_id, run_source),
+                (
+                    self.settings.lease_duration_seconds,
+                    file_id,
+                    target_id,
+                    run_source,
+                ),
             ).fetchone()
 
             if file_row is None:
                 return None
 
-            attempt_number = file_row[0]
+            attempt_number, lease_expires_at = file_row
 
             attempt_row = connection.execute(
                 """
@@ -285,9 +300,10 @@ class PostgresIngestionRepository(IngestionRepository):
                     file_id,
                     target_id,
                     run_id,
-                    attempt_number
+                    attempt_number,
+                    started_at
                 )
-                VALUES (%s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, clock_timestamp())
                 RETURNING attempt_id, started_at
                 """,
                 (
@@ -310,6 +326,7 @@ class PostgresIngestionRepository(IngestionRepository):
                 target_id=target_id,
                 run_id=run_id,
                 started_at=started_at,
+                lease_expires_at=lease_expires_at,
             )
 
     def finish_attempt(
@@ -335,7 +352,7 @@ class PostgresIngestionRepository(IngestionRepository):
 
             file_row = connection.execute(
                 """
-                SELECT status, attempt_count
+                SELECT status, attempt_count, lease_expires_at
                 FROM ingestion.files
                 WHERE file_id = %s
                     AND target_id = %s
@@ -347,16 +364,26 @@ class PostgresIngestionRepository(IngestionRepository):
             if file_row is None:
                 raise InvalidAttemptError(f"Unknown file: {claim.file_id}")
 
-            current_status, current_attempt = file_row
+            current_status, current_attempt, lease_expires_at = file_row
 
             if current_status != "in_progress" or current_attempt != claim.attempt_number:
                 raise InvalidAttemptError(f"Stale attempt: {claim.attempt_id}")
+
+            lease_valid = connection.execute(
+                """
+                SELECT %s::TIMESTAMPTZ > clock_timestamp()
+                """,
+                (lease_expires_at,),
+            ).fetchone()
+
+            if lease_valid is None or lease_valid[0] is not True:
+                raise InvalidAttemptError(f"Expired lease: {claim.attempt_id}")
 
             cursor = connection.execute(
                 """
                 UPDATE ingestion.attempts
                 SET
-                    finished_at = NOW(),
+                    finished_at = clock_timestamp(),
                     outcome = %s,
                     http_status = %s,
                     error_code = %s,
@@ -391,17 +418,19 @@ class PostgresIngestionRepository(IngestionRepository):
                 UPDATE ingestion.files
                 SET
                     status = %s,
-                    updated_at = NOW(),
+                    updated_at = clock_timestamp(),
                     next_retry_at = %s,
                     last_error = %s,
+                    lease_expires_at = NULL,
                     stored_at = CASE
-                        WHEN %s THEN COALESCE(stored_at, NOW())
+                        WHEN %s THEN COALESCE(stored_at, clock_timestamp())
                         ELSE stored_at
                     END
                 WHERE file_id = %s
                     AND target_id = %s
                     AND status = 'in_progress'
                     AND attempt_count = %s
+                    AND lease_expires_at > clock_timestamp()
                 """,
                 (
                     completion.file_status.value,
@@ -416,3 +445,147 @@ class PostgresIngestionRepository(IngestionRepository):
 
             if cursor.rowcount != 1:
                 raise InvalidAttemptError(f"Unable to finalize file: {claim.file_id}")
+
+    def renew_lease(
+        self,
+        claim: AttemptClaim,
+    ) -> bool:
+        """Renew the lease of an active ingestion attempt."""
+
+        with self._connect() as connection:
+            run = connection.execute(
+                """
+                SELECT run_id
+                FROM ingestion.runs
+                WHERE run_id = %s
+                    AND target_id = %s
+                    AND status = 'running'
+                FOR SHARE
+                """,
+                (claim.run_id, claim.target_id),
+            ).fetchone()
+
+            if run is None:
+                return False
+
+            cursor = connection.execute(
+                """
+                UPDATE ingestion.files AS f
+                SET
+                    lease_expires_at = clock_timestamp()
+                        + (%s * INTERVAL '1 second'),
+                    updated_at = clock_timestamp()
+                WHERE f.file_id = %s
+                    AND f.target_id = %s
+                    AND f.status = 'in_progress'
+                    AND f.attempt_count = %s
+                    AND f.lease_expires_at > clock_timestamp()
+                    AND EXISTS (
+                        SELECT 1
+                        FROM ingestion.attempts AS a
+                        WHERE a.attempt_id = %s
+                            AND a.file_id = f.file_id
+                            AND a.target_id = f.target_id
+                            AND a.attempt_number = f.attempt_count
+                            AND a.run_id = %s
+                            AND a.outcome = 'running'
+                    )
+                """,
+                (
+                    self.settings.lease_duration_seconds,
+                    claim.file_id,
+                    claim.target_id,
+                    claim.attempt_number,
+                    claim.attempt_id,
+                    claim.run_id,
+                ),
+            )
+
+            return cursor.rowcount == 1
+
+    def recover_expired_attempts(
+        self,
+        *,
+        target_id: str,
+        limit: int = 100,
+    ) -> int:
+        """Recover expired leases in a bounded transaction."""
+
+        if not 1 <= limit <= 1000:
+            raise ValueError("Recovery limit must be between 1 and 1000")
+
+        with self._connect() as connection:
+            expired_files = connection.execute(
+                """
+                SELECT
+                    file_id,
+                    target_id,
+                    attempt_count
+                FROM ingestion.files
+                WHERE target_id = %s
+                    AND status = 'in_progress'
+                    AND lease_expires_at <= clock_timestamp()
+                ORDER BY lease_expires_at, file_id
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED
+                """,
+                (target_id, limit),
+            ).fetchall()
+
+            recovered_count = 0
+
+            for file_id, file_target, attempt_number in expired_files:
+                attempt_cursor = connection.execute(
+                    """
+                    UPDATE ingestion.attempts
+                    SET
+                        outcome = 'abandoned',
+                        finished_at = clock_timestamp(),
+                        error_code = 'LEASE_EXPIRED',
+                        error_message = 'Ingestion lease expired',
+                        retryable = TRUE
+                    WHERE file_id = %s
+                        AND target_id = %s
+                        AND attempt_number = %s
+                        AND outcome = 'running'
+                    """,
+                    (
+                        file_id,
+                        file_target,
+                        attempt_number,
+                    ),
+                )
+
+                if attempt_cursor.rowcount != 1:
+                    raise InvalidAttemptError(f"Missing active attempt for file: {file_id}")
+
+                file_cursor = connection.execute(
+                    """
+                    UPDATE ingestion.files
+                    SET
+                        status = 'retry_pending',
+                        lease_expires_at = NULL,
+                        updated_at = clock_timestamp(),
+                        next_retry_at = clock_timestamp()
+                            + (%s * INTERVAL '1 second'),
+                        last_error = 'Ingestion lease expired'
+                    WHERE file_id = %s
+                        AND target_id = %s
+                        AND status = 'in_progress'
+                        AND attempt_count = %s
+                        AND lease_expires_at <= clock_timestamp()
+                    """,
+                    (
+                        self.settings.lease_recovery_delay_seconds,
+                        file_id,
+                        file_target,
+                        attempt_number,
+                    ),
+                )
+
+                if file_cursor.rowcount != 1:
+                    raise InvalidAttemptError(f"Unable to recover file: {file_id}")
+
+                recovered_count += 1
+
+            return recovered_count

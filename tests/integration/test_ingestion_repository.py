@@ -144,13 +144,556 @@ def get_file_state(repository, registered_file):
                 status,
                 attempt_count,
                 stored_at,
-                next_retry_at
+                next_retry_at,
+                lease_expires_at
             FROM ingestion.files
             WHERE file_id = %s
                 AND target_id = %s
             """,
             (source_file.file_id, target_id),
         ).fetchone()
+
+
+def expire_lease(repository, claim):
+    with repository._connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() - INTERVAL '1 second'
+            WHERE file_id = %s
+                AND target_id = %s
+                AND attempt_count = %s
+                AND status = 'in_progress'
+            """,
+            (
+                claim.file_id,
+                claim.target_id,
+                claim.attempt_number,
+            ),
+        )
+
+        assert cursor.rowcount == 1
+
+
+def make_retry_eligible(repository, claim):
+    with repository._connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE ingestion.files
+            SET next_retry_at =
+                clock_timestamp() - INTERVAL '1 second'
+            WHERE file_id = %s
+                AND target_id = %s
+                AND status = 'retry_pending'
+            """,
+            (claim.file_id, claim.target_id),
+        )
+
+        assert cursor.rowcount == 1
+
+
+def get_attempt_state(repository, claim):
+    with repository._connect() as connection:
+        return connection.execute(
+            """
+            SELECT
+                outcome,
+                finished_at,
+                error_code,
+                error_message,
+                retryable
+            FROM ingestion.attempts
+            WHERE attempt_id = %s
+            """,
+            (claim.attempt_id,),
+        ).fetchone()
+
+
+def test_claim_creates_lease(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    assert claim is not None
+    assert claim.lease_expires_at > claim.started_at
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "in_progress"
+    assert state[1] == 1
+    assert state[4] is not None
+    assert state[4] == claim.lease_expires_at
+
+    duration = (claim.lease_expires_at - claim.started_at).total_seconds()
+
+    assert duration == pytest.approx(
+        repository.settings.lease_duration_seconds,
+        abs=5,
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        AttemptOutcome.STORED,
+        AttemptOutcome.SKIPPED,
+        AttemptOutcome.STORAGE_FAILED,
+    ],
+)
+def test_finish_clears_lease(
+    repository,
+    registered_file,
+    outcome,
+):
+    claim = claim_registered_file(repository, registered_file)
+
+    if outcome == AttemptOutcome.STORAGE_FAILED:
+        completion = AttemptCompletion(
+            outcome=outcome,
+            error_code="AccessDenied",
+            error_message="Storage access denied",
+        )
+    else:
+        completion = AttemptCompletion(outcome=outcome)
+
+    repository.finish_attempt(claim, completion)
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] != "in_progress"
+    assert state[4] is None
+
+
+def test_renew_active_lease(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    with repository._connect() as connection:
+        previous_expiration = connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() + INTERVAL '10 seconds'
+            WHERE file_id = %s
+                AND target_id = %s
+            RETURNING lease_expires_at
+            """,
+            (claim.file_id, claim.target_id),
+        ).fetchone()[0]
+
+    assert repository.renew_lease(claim) is True
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "in_progress"
+    assert state[1] == claim.attempt_number
+    assert state[4] > previous_expiration
+
+    attempt = get_attempt_state(repository, claim)
+
+    assert attempt[0] == "running"
+    assert attempt[1] is None
+
+
+def test_renew_expired_lease(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, claim)
+
+    before = get_file_state(repository, registered_file)
+
+    assert repository.renew_lease(claim) is False
+
+    after = get_file_state(repository, registered_file)
+
+    assert after == before
+
+
+def test_finish_expired_attempt(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, claim)
+
+    before = get_file_state(repository, registered_file)
+
+    with pytest.raises(InvalidAttemptError):
+        repository.finish_attempt(
+            claim,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    assert get_file_state(repository, registered_file) == before
+
+    attempt = get_attempt_state(repository, claim)
+
+    assert attempt[0] == "running"
+    assert attempt[1] is None
+
+
+def test_recover_expired_attempt(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, claim)
+
+    recovered = repository.recover_expired_attempts(
+        target_id=claim.target_id,
+    )
+
+    assert recovered == 1
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "retry_pending"
+    assert state[1] == 1
+    assert state[2] is None
+    assert state[3] is not None
+    assert state[4] is None
+
+    attempt = get_attempt_state(repository, claim)
+
+    assert attempt[0] == "abandoned"
+    assert attempt[1] is not None
+    assert attempt[2] == "LEASE_EXPIRED"
+    assert attempt[3] == "Ingestion lease expired"
+    assert attempt[4] is True
+
+    retry_delay = (state[3] - attempt[1]).total_seconds()
+
+    assert retry_delay == pytest.approx(
+        repository.settings.lease_recovery_delay_seconds,
+        abs=2,
+    )
+
+    # Recovery must be idempotent.
+    assert (
+        repository.recover_expired_attempts(
+            target_id=claim.target_id,
+        )
+        == 0
+    )
+
+
+def test_recover_active_attempt(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    before = get_file_state(repository, registered_file)
+
+    recovered = repository.recover_expired_attempts(
+        target_id=claim.target_id,
+    )
+
+    assert recovered == 0
+
+    assert get_file_state(repository, registered_file) == before
+
+    attempt = get_attempt_state(repository, claim)
+
+    assert attempt[0] == "running"
+
+
+def test_recovery_target_isolation(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, claim)
+
+    unrelated_target = f"integration-test-{uuid4().hex}"
+
+    recovered = repository.recover_expired_attempts(
+        target_id=unrelated_target,
+    )
+
+    assert recovered == 0
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "in_progress"
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=claim.target_id,
+        )
+        == 1
+    )
+
+
+def test_claim_after_recovery(repository, registered_file):
+    first = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, first)
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+        )
+        == 1
+    )
+
+    make_retry_eligible(repository, first)
+
+    second = claim_registered_file(repository, registered_file)
+
+    assert second is not None
+    assert second.attempt_number == 2
+    assert second.attempt_id != first.attempt_id
+
+    with pytest.raises(InvalidAttemptError):
+        repository.finish_attempt(
+            first,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    repository.finish_attempt(
+        second,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "stored"
+    assert state[1] == 2
+    assert state[4] is None
+
+    assert get_attempt_state(repository, first)[0] == "abandoned"
+    assert get_attempt_state(repository, second)[0] == "stored"
+
+
+def test_renew_stale_attempt(repository, registered_file):
+    first = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, first)
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+        )
+        == 1
+    )
+
+    make_retry_eligible(repository, first)
+
+    second = claim_registered_file(repository, registered_file)
+
+    assert second is not None
+
+    before = get_file_state(repository, registered_file)
+
+    assert repository.renew_lease(first) is False
+
+    assert get_file_state(repository, registered_file) == before
+
+    assert repository.renew_lease(second) is True
+
+
+def test_concurrent_recovery(repository, registered_file):
+    claim = claim_registered_file(repository, registered_file)
+
+    expire_lease(repository, claim)
+
+    barrier = Barrier(2, timeout=10)
+
+    def worker():
+        barrier.wait()
+
+        return repository.recover_expired_attempts(
+            target_id=claim.target_id,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(worker) for _ in range(2)]
+
+        results = [future.result(timeout=15) for future in futures]
+
+    assert sorted(results) == [0, 1]
+
+    state = get_file_state(repository, registered_file)
+
+    assert state[0] == "retry_pending"
+    assert state[1] == 1
+    assert state[4] is None
+
+    attempt = get_attempt_state(repository, claim)
+
+    assert attempt[0] == "abandoned"
+
+
+def register_additional_file(repository, registered_file):
+    original, target_id, run_id = registered_file
+
+    timestamp_str = original.publication_timestamp.strftime("%Y%m%d%H%M%S")
+
+    source_file = SourceFile(
+        source="gdelt",
+        dataset="mentions",
+        publication_timestamp=original.publication_timestamp,
+        filename=f"{timestamp_str}.mentions.CSV.zip",
+        url=(f"https://data.gdeltproject.org/gdeltv2/{timestamp_str}.mentions.CSV.zip"),
+        expected_size=2000,
+        checksum="b" * 32,
+    )
+
+    repository.register_file(
+        source_file,
+        target_id=target_id,
+        storage_backend="local",
+        storage_bucket="test-bronze",
+    )
+
+    return source_file, target_id, run_id
+
+
+def test_recover_multiple_attempts(
+    repository,
+    registered_file,
+):
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first = claim_registered_file(repository, registered_file)
+    second = claim_registered_file(repository, additional_file)
+
+    expire_lease(repository, first)
+    expire_lease(repository, second)
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+            limit=1,
+        )
+        == 1
+    )
+
+    states = [
+        get_file_state(repository, registered_file)[0],
+        get_file_state(repository, additional_file)[0],
+    ]
+
+    assert sorted(states) == [
+        "in_progress",
+        "retry_pending",
+    ]
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+            limit=1,
+        )
+        == 1
+    )
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+            limit=1,
+        )
+        == 0
+    )
+
+    assert get_attempt_state(repository, first)[0] == "abandoned"
+    assert get_attempt_state(repository, second)[0] == "abandoned"
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 1001])
+def test_invalid_recovery_limit(
+    repository,
+    registered_file,
+    limit,
+):
+    _, target_id, _ = registered_file
+
+    with pytest.raises(ValueError):
+        repository.recover_expired_attempts(
+            target_id=target_id,
+            limit=limit,
+        )
+
+
+def test_recovery_rollback(repository, registered_file):
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first = claim_registered_file(repository, registered_file)
+    second = claim_registered_file(repository, additional_file)
+
+    with repository._connect() as connection:
+        # Force deterministic recovery order.
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() - INTERVAL '10 minutes'
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (first.file_id, first.target_id),
+        )
+
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() - INTERVAL '1 minute'
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (second.file_id, second.target_id),
+        )
+
+        # Introduce an inconsistency in the test database.
+        connection.execute(
+            """
+            DELETE FROM ingestion.attempts
+            WHERE attempt_id = %s
+            """,
+            (second.attempt_id,),
+        )
+
+    first_before = get_file_state(repository, registered_file)
+    second_before = get_file_state(repository, additional_file)
+    attempt_before = get_attempt_state(repository, first)
+
+    with pytest.raises(InvalidAttemptError):
+        repository.recover_expired_attempts(
+            target_id=first.target_id,
+            limit=2,
+        )
+
+    # The first recovery must also have been rolled back.
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == first_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            additional_file,
+        )
+        == second_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            first,
+        )
+        == attempt_before
+    )
+
+    assert attempt_before[0] == "running"
 
 
 def test_claim_file(repository, registered_file):
@@ -360,3 +903,321 @@ def test_cannot_finish_run_with_active_attempt(repository, registered_file):
             skipped_count=0,
             failed_count=0,
         )
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "partial", "failed"],
+)
+def test_finish_run(
+    repository,
+    registered_file,
+    status,
+):
+    _, _, run_id = registered_file
+
+    repository.finish_run(
+        run_id,
+        status=status,
+        discovered_count=1,
+        stored_count=0,
+        skipped_count=0,
+        failed_count=0,
+    )
+
+    with repository._connect() as connection:
+        row = connection.execute(
+            """
+            SELECT
+                status,
+                finished_at,
+                discovered_count
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+    assert row[0] == status
+    assert row[1] is not None
+    assert row[2] == 1
+
+
+def test_invalid_final_run_status(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    with pytest.raises(ValueError):
+        repository.finish_run(
+            run_id,
+            status="running",
+            discovered_count=0,
+            stored_count=0,
+            skipped_count=0,
+            failed_count=0,
+        )
+
+
+def test_duplicate_run_completion(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    parameters = {
+        "status": "completed",
+        "discovered_count": 0,
+        "stored_count": 0,
+        "skipped_count": 0,
+        "failed_count": 0,
+    }
+
+    repository.finish_run(run_id, **parameters)
+
+    with pytest.raises(InvalidRunError):
+        repository.finish_run(run_id, **parameters)
+
+
+def test_claim_unknown_run(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Unknown run",
+    ):
+        repository.claim_file(
+            file_id=source_file.file_id,
+            target_id=target_id,
+            run_id=uuid4(),
+        )
+
+
+def test_claim_inactive_run(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    repository.finish_run(
+        run_id,
+        status="completed",
+        discovered_count=0,
+        stored_count=0,
+        skipped_count=0,
+        failed_count=0,
+    )
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Run is not active",
+    ):
+        repository.claim_file(
+            file_id=source_file.file_id,
+            target_id=target_id,
+            run_id=run_id,
+        )
+
+
+def test_claim_target_mismatch(
+    repository,
+    registered_file,
+):
+    source_file, _, run_id = registered_file
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Run target mismatch",
+    ):
+        repository.claim_file(
+            file_id=source_file.file_id,
+            target_id=f"unrelated-{uuid4().hex}",
+            run_id=run_id,
+        )
+
+
+def test_register_file_preserves_state(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim_registered_file(repository, registered_file)
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    repository.register_file(
+        source_file,
+        target_id=target_id,
+        storage_backend="local",
+        storage_bucket="test-bronze",
+    )
+
+    after = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("expected_size", 999999),
+        ("checksum", "c" * 32),
+    ],
+)
+def test_register_file_metadata_conflict(
+    repository,
+    registered_file,
+    field,
+    value,
+):
+    source_file, target_id, _ = registered_file
+
+    conflicting_file = SourceFile.model_validate(
+        {
+            **source_file.model_dump(),
+            field: value,
+        }
+    )
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Conflicting metadata",
+    ):
+        repository.register_file(
+            conflicting_file,
+            target_id=target_id,
+            storage_backend="local",
+            storage_bucket="test-bronze",
+        )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+
+def test_finish_invalid_attempt_identity(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    invalid_claim = claim.model_copy(
+        update={
+            "attempt_id": claim.attempt_id + 1,
+        }
+    )
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    with pytest.raises(
+        InvalidAttemptError,
+        match="Invalid or finalized attempt",
+    ):
+        repository.finish_attempt(
+            invalid_claim,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "running"
+    )
+
+
+def test_renew_lease_unknown_run(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    invalid_claim = claim.model_copy(update={"run_id": uuid4()})
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert (
+        repository.renew_lease(
+            invalid_claim,
+        )
+        is False
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+
+def test_finish_attempt_unknown_run(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    invalid_claim = claim.model_copy(update={"run_id": uuid4()})
+
+    with pytest.raises(InvalidRunError):
+        repository.finish_attempt(
+            invalid_claim,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "running"
+    )

@@ -24,6 +24,7 @@ class AttemptOutcome(StrEnum):
     SKIPPED = "skipped"
     DOWNLOAD_FAILED = "download_failed"
     STORAGE_FAILED = "storage_failed"
+    ABANDONED = "abandoned"
 
 
 class RunStatus(StrEnum):
@@ -42,14 +43,22 @@ class AttemptClaim(BaseModel):
 
     run_id: UUID
     started_at: datetime
+    lease_expires_at: datetime
 
-    @field_validator("started_at")
+    @field_validator("started_at", "lease_expires_at")
     @classmethod
     def validate_timestamp(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("Timestamp must be timezone-aware")
 
         return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_lease(self):
+        if self.lease_expires_at <= self.started_at:
+            raise ValueError("Lease expiration must be later than attempt start")
+
+        return self
 
 
 class AttemptCompletion(BaseModel):
@@ -92,6 +101,9 @@ class AttemptCompletion(BaseModel):
     def validate_completion(self):
         if self.outcome == AttemptOutcome.RUNNING:
             raise ValueError("Running is not a completion outcome")
+
+        if self.outcome == AttemptOutcome.ABANDONED:
+            raise ValueError("Abandoned attempts must be finalized by lease recovery")
 
         if self.successful:
             if self.retryable or self.next_retry_at is not None:

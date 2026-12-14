@@ -80,3 +80,21 @@ class IngestionRepository(ABC):
     ) -> None:
         """Atomically finalize an attempt and update the file."""
         raise NotImplementedError
+
+    @abstractmethod
+    def renew_lease(
+        self,
+        claim: AttemptClaim,
+    ) -> bool:
+        """Extend an active and unexpired file lease."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def recover_expired_attempts(
+        self,
+        *,
+        target_id: str,
+        limit: int = 100,
+    ) -> int:
+        """Recover expired ingestion attempts."""
+        raise NotImplementedError

@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -55,6 +55,35 @@ class IngestionSettings(BaseSettings):
     postgres_user: str = "industriascope"
     postgres_password: SecretStr = SecretStr("")
     postgres_connect_timeout: int = 5
+
+    # Ingestion lease configuration
+    lease_duration_seconds: int = Field(
+        default=900,
+        gt=0,
+    )
+
+    lease_heartbeat_seconds: int = Field(
+        default=60,
+        gt=0,
+    )
+
+    lease_recovery_delay_seconds: int = Field(
+        default=30,
+        ge=0,
+    )
+
+    lease_recovery_batch_size: int = Field(
+        default=100,
+        gt=0,
+        le=1000,
+    )
+
+    @model_validator(mode="after")
+    def validate_lease_configuration(self):
+        if self.lease_heartbeat_seconds >= self.lease_duration_seconds:
+            raise ValueError("Lease heartbeat must be shorter than lease duration")
+
+        return self
 
 
 @lru_cache
