@@ -95,6 +95,8 @@ class IngestionSettings(BaseSettings):
         le=1000,
     )
 
+    environment: str = "dev"
+
     @model_validator(mode="after")
     def validate_lease_configuration(self):
         if self.lease_heartbeat_seconds >= self.lease_duration_seconds:
