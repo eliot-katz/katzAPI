@@ -8,6 +8,7 @@ from services.ingestion.exceptions import (
     DiscoveryError,
     DownloadError,
     InvalidAttemptError,
+    RepositoryError,
     StorageConflictError,
     StorageError,
 )
@@ -26,6 +27,7 @@ from shared.contracts.persistence import (
     AttemptClaim,
     AttemptCompletion,
     AttemptOutcome,
+    PersistentFileStatus,
 )
 
 logger = logging.getLogger(__name__)
@@ -513,22 +515,49 @@ class IngestionOrchestrator:
         self,
         source_file: SourceFile,
     ) -> FileProcessingOutcome:
-        """Inspect an archive without acquiring a new attempt."""
+        status = self.repository.get_file_status(
+            file_id=source_file.file_id,
+            target_id=self.target.target_id,
+        )
+
+        if status is None:
+            raise RepositoryError(f"Registered file not found: {source_file.file_id}")
+
+        if status == PersistentFileStatus.FAILED:
+            logger.warning(
+                "File has permanently failed: file_id=%s",
+                source_file.file_id,
+            )
+            return FileProcessingOutcome.FAILED
+
+        if status != PersistentFileStatus.STORED:
+            logger.info(
+                "File processing deferred: file_id=%s status=%s",
+                source_file.file_id,
+                status.value,
+            )
+            return FileProcessingOutcome.DEFERRED
 
         try:
-            if self.storage.exists(source_file):
-                return FileProcessingOutcome.SKIPPED
+            exists = self.storage.exists(source_file)
 
         except StorageError as error:
             logger.warning(
-                "Unable to verify unclaimed file: file_id=%s error=%s",
+                "Stored file verification failed: file_id=%s error=%s",
                 source_file.file_id,
                 type(error).__name__,
             )
-
             return FileProcessingOutcome.FAILED
 
-        return FileProcessingOutcome.DEFERRED
+        if not exists:
+            logger.error(
+                "Storage inconsistency: registered object is missing: file_id=%s object_key=%s",
+                source_file.file_id,
+                source_file.object_key,
+            )
+            return FileProcessingOutcome.FAILED
+
+        return FileProcessingOutcome.SKIPPED
 
     def _create_run_heartbeat(
         self,

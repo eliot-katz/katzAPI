@@ -13,6 +13,7 @@ from services.ingestion.exceptions import (
     HeartbeatShutdownError,
     InvalidAttemptError,
     LeaseLostError,
+    RepositoryError,
     StorageConflictError,
     StorageError,
 )
@@ -36,6 +37,7 @@ from shared.contracts.ingestion import (
 from shared.contracts.persistence import (
     AttemptClaim,
     AttemptOutcome,
+    PersistentFileStatus,
     RunStatus,
 )
 
@@ -365,59 +367,210 @@ def test_process_concurrent_upload(
     assert completion.outcome == AttemptOutcome.SKIPPED
 
 
-@pytest.mark.parametrize(
-    ("object_exists", "expected_outcome"),
-    [
-        (True, FileProcessingOutcome.SKIPPED),
-        (False, FileProcessingOutcome.DEFERRED),
-    ],
-)
-def test_process_unclaimed_file(
+def test_unclaimed_stored_file_is_skipped(
     orchestrator,
-    source_file,
     processing_context,
-    object_exists,
-    expected_outcome,
+    source_file,
 ):
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.return_value = True
+
     context, _, _ = processing_context
 
-    orchestrator.repository.claim_file.return_value = None
-    orchestrator.storage.exists.return_value = object_exists
-
-    result = orchestrator.process_file(
+    outcome = orchestrator.process_file(
         context,
         source_file,
     )
 
-    assert result == expected_outcome
-    assert context.processed_count == 1
+    assert outcome == FileProcessingOutcome.SKIPPED
+    assert context.skipped_count == 1
+
+    orchestrator.repository.get_file_status.assert_called_once_with(
+        file_id=source_file.file_id,
+        target_id=context.target_id,
+    )
 
     orchestrator.collector.download.assert_not_called()
     orchestrator.storage.store.assert_not_called()
     orchestrator.repository.finish_attempt.assert_not_called()
-    orchestrator.repository.renew_lease.assert_not_called()
 
 
-def test_unclaimed_file_verification_failure(
+@pytest.mark.parametrize(
+    "status",
+    [
+        PersistentFileStatus.DISCOVERED,
+        PersistentFileStatus.IN_PROGRESS,
+        PersistentFileStatus.RETRY_PENDING,
+    ],
+)
+def test_unclaimed_pending_file_is_deferred(
     orchestrator,
-    source_file,
     processing_context,
+    source_file,
+    status,
 ):
+    orchestrator.repository.claim_file.return_value = None
+    orchestrator.repository.get_file_status.return_value = status
+
+    # An existing object must not produce a false success.
+    orchestrator.storage.exists.return_value = True
+
     context, _, _ = processing_context
 
-    orchestrator.repository.claim_file.return_value = None
-    orchestrator.storage.exists.side_effect = StorageError("Storage unavailable")
-
-    result = orchestrator.process_file(
+    outcome = orchestrator.process_file(
         context,
         source_file,
     )
 
-    assert result == FileProcessingOutcome.FAILED
+    assert outcome == FileProcessingOutcome.DEFERRED
+    assert context.deferred_count == 1
+    assert context.skipped_count == 0
+
+    orchestrator.storage.exists.assert_not_called()
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+
+def test_unclaimed_failed_file_remains_failed(
+    orchestrator,
+    processing_context,
+    source_file,
+):
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.FAILED
+
+    context, _, _ = processing_context
+
+    outcome = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert outcome == FileProcessingOutcome.FAILED
     assert context.failed_count == 1
 
-    orchestrator.repository.finish_attempt.assert_not_called()
+    orchestrator.storage.exists.assert_not_called()
     orchestrator.collector.download.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+
+def test_unclaimed_stored_file_missing_from_storage(
+    orchestrator,
+    processing_context,
+    source_file,
+):
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.return_value = False
+
+    context, _, _ = processing_context
+
+    outcome = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert outcome == FileProcessingOutcome.FAILED
+    assert context.failed_count == 1
+    assert context.skipped_count == 0
+
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        StorageError("Storage unavailable"),
+        StorageConflictError("Object metadata mismatch"),
+    ],
+)
+def test_unclaimed_stored_file_verification_failure(
+    orchestrator,
+    processing_context,
+    source_file,
+    error,
+):
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.side_effect = error
+
+    context, _, _ = processing_context
+
+    outcome = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert outcome == FileProcessingOutcome.FAILED
+    assert context.failed_count == 1
+
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+
+def test_unclaimed_file_missing_from_registry(
+    orchestrator,
+    processing_context,
+    source_file,
+):
+    orchestrator.repository.claim_file.return_value = None
+    orchestrator.repository.get_file_status.return_value = None
+
+    with pytest.raises(
+        RepositoryError,
+        match="Registered file not found",
+    ):
+        context, _, _ = processing_context
+
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    assert context.processed_count == 0
+
+    orchestrator.storage.exists.assert_not_called()
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+
+def test_unclaimed_file_status_lookup_failure(
+    orchestrator,
+    processing_context,
+    source_file,
+):
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.side_effect = RepositoryError("Database unavailable")
+
+    with pytest.raises(
+        RepositoryError,
+        match="Database unavailable",
+    ):
+        context, _, _ = processing_context
+
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    assert context.processed_count == 0
+
+    orchestrator.storage.exists.assert_not_called()
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
 
 
 @pytest.mark.parametrize(

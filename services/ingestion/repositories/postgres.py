@@ -15,6 +15,7 @@ from shared.contracts.ingestion import DataSource, SourceFile
 from shared.contracts.persistence import (
     AttemptClaim,
     AttemptCompletion,
+    PersistentFileStatus,
 )
 from shared.infrastructure.postgres import (
     create_postgres_connection,
@@ -1028,3 +1029,25 @@ class PostgresIngestionRepository(IngestionRepository):
         ).fetchone()
 
         return row is not None and row[0] is True
+
+    def get_file_status(
+        self,
+        *,
+        file_id: str,
+        target_id: str,
+    ) -> PersistentFileStatus | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT status
+                FROM ingestion.files
+                WHERE file_id = %s
+                AND target_id = %s
+                """,
+                (file_id, target_id),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        return PersistentFileStatus(row[0])

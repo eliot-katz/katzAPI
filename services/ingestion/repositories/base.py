@@ -8,6 +8,7 @@ from shared.contracts.ingestion import SourceFile
 from shared.contracts.persistence import (
     AttemptClaim,
     AttemptCompletion,
+    PersistentFileStatus,
 )
 
 
@@ -118,4 +119,14 @@ class IngestionRepository(ABC):
 
         Return the number of runs successfully recovered.
         """
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_file_status(
+        self,
+        *,
+        file_id: str,
+        target_id: str,
+    ) -> PersistentFileStatus | None:
+        """Return the current persistent status of a registered file."""
         raise NotImplementedError

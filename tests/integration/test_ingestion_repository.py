@@ -23,6 +23,7 @@ from shared.contracts.ingestion import DataSource, SourceFile
 from shared.contracts.persistence import (
     AttemptCompletion,
     AttemptOutcome,
+    PersistentFileStatus,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -3792,3 +3793,118 @@ def test_postgres_heartbeat_stops_renewing(
     assert state[2] is not None
 
     assert not worker.failed
+
+
+def test_get_discovered_file_status(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    status = repository.get_file_status(
+        file_id=source_file.file_id,
+        target_id=target_id,
+    )
+
+    assert status == PersistentFileStatus.DISCOVERED
+
+
+def test_get_in_progress_file_status(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    status = repository.get_file_status(
+        file_id=source_file.file_id,
+        target_id=target_id,
+    )
+
+    assert status == PersistentFileStatus.IN_PROGRESS
+
+
+def test_get_stored_file_status(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    status = repository.get_file_status(
+        file_id=source_file.file_id,
+        target_id=target_id,
+    )
+
+    assert status == PersistentFileStatus.STORED
+
+
+def test_get_unknown_file_status(
+    repository,
+    registered_file,
+):
+    _, target_id, _ = registered_file
+
+    status = repository.get_file_status(
+        file_id="unknown-file",
+        target_id=target_id,
+    )
+
+    assert status is None
+
+
+def test_get_file_status_target_isolation(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    status = repository.get_file_status(
+        file_id=source_file.file_id,
+        target_id=f"{target_id}-other",
+    )
+
+    assert status is None
+
+
+def test_get_recovered_file_status(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_lease(repository, claim)
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    status = repository.get_file_status(
+        file_id=source_file.file_id,
+        target_id=target_id,
+    )
+
+    assert status == PersistentFileStatus.RETRY_PENDING
