@@ -98,3 +98,24 @@ class IngestionRepository(ABC):
     ) -> int:
         """Recover expired ingestion attempts."""
         raise NotImplementedError
+
+    @abstractmethod
+    def renew_run_lease(
+        self,
+        run_id: UUID,
+    ) -> bool:
+        """Renew the lease of an active ingestion run."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def recover_expired_runs(
+        self,
+        *,
+        target_id: str,
+        limit: int = 100,
+    ) -> int:
+        """Recover expired ingestion runs.
+
+        Return the number of runs successfully recovered.
+        """
+        raise NotImplementedError

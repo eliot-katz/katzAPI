@@ -32,6 +32,7 @@ class RunStatus(StrEnum):
     COMPLETED = "completed"
     PARTIAL = "partial"
     FAILED = "failed"
+    ABANDONED = "abandoned"
 
 
 class AttemptClaim(BaseModel):

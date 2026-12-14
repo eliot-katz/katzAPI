@@ -78,10 +78,30 @@ class IngestionSettings(BaseSettings):
         le=1000,
     )
 
+    # Run lease configuration
+    run_lease_duration_seconds: int = Field(
+        default=900,
+        gt=0,
+    )
+
+    run_lease_heartbeat_seconds: int = Field(
+        default=60,
+        gt=0,
+    )
+
+    run_recovery_batch_size: int = Field(
+        default=100,
+        gt=0,
+        le=1000,
+    )
+
     @model_validator(mode="after")
     def validate_lease_configuration(self):
         if self.lease_heartbeat_seconds >= self.lease_duration_seconds:
             raise ValueError("Lease heartbeat must be shorter than lease duration")
+
+        if self.run_lease_heartbeat_seconds >= self.run_lease_duration_seconds:
+            raise ValueError("Run heartbeat must be shorter than run lease duration")
 
         return self
 

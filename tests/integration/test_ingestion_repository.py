@@ -2,6 +2,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -14,7 +15,7 @@ from services.ingestion.exceptions import (
 from services.ingestion.repositories.postgres import (
     PostgresIngestionRepository,
 )
-from shared.contracts.ingestion import SourceFile
+from shared.contracts.ingestion import DataSource, SourceFile
 from shared.contracts.persistence import (
     AttemptCompletion,
     AttemptOutcome,
@@ -52,7 +53,7 @@ def registered_file(repository):
     timestamp_str = timestamp.strftime("%Y%m%d%H%M%S")
 
     source_file = SourceFile(
-        source="gdelt",
+        source=DataSource.GDELT,
         dataset="events",
         publication_timestamp=timestamp,
         filename=f"{timestamp_str}.export.CSV.zip",
@@ -62,13 +63,13 @@ def registered_file(repository):
     )
 
     run_id = repository.create_run(
-        source="gdelt",
+        source=DataSource.GDELT,
         target_id=target_id,
     )
 
     try:
         repository.register_publication(
-            source="gdelt",
+            source=DataSource.GDELT,
             publication_timestamp=timestamp,
         )
 
@@ -1220,4 +1221,2162 @@ def test_finish_attempt_unknown_run(
             claim,
         )[0]
         == "running"
+    )
+
+
+def get_run_state(repository, run_id):
+    with repository._connect() as connection:
+        return connection.execute(
+            """
+            SELECT
+                status,
+                started_at,
+                last_heartbeat_at,
+                lease_expires_at,
+                finished_at
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+
+def expire_run_lease(repository, run_id):
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.runs
+            SET
+                last_heartbeat_at = clock_timestamp()
+                    - INTERVAL '2 minutes',
+                lease_expires_at = clock_timestamp()
+                    - INTERVAL '1 minute'
+            WHERE run_id = %s
+              AND status = 'running'
+            """,
+            (run_id,),
+        )
+
+
+def test_create_run_lease(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    state = get_run_state(
+        repository,
+        run_id,
+    )
+
+    status, started, heartbeat, expires, finished = state
+
+    assert status == "running"
+    assert started == heartbeat
+    assert expires > heartbeat
+    assert finished is None
+
+    assert (expires - heartbeat).total_seconds() == (repository.settings.run_lease_duration_seconds)
+
+
+def test_renew_active_run_lease(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.runs
+            SET
+                last_heartbeat_at = last_heartbeat_at
+                    - INTERVAL '1 second',
+                lease_expires_at = lease_expires_at
+                    - INTERVAL '1 second'
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        )
+
+    before = get_run_state(repository, run_id)
+
+    assert repository.renew_run_lease(run_id) is True
+
+    after = get_run_state(repository, run_id)
+
+    assert after[0] == "running"
+    assert after[1] == before[1]
+    assert after[2] > before[2]
+    assert after[3] > before[3]
+    assert after[4] is None
+
+
+def test_renew_expired_run_lease(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    expire_run_lease(repository, run_id)
+
+    before = get_run_state(repository, run_id)
+
+    assert repository.renew_run_lease(run_id) is False
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == before
+    )
+
+
+def test_renew_unknown_run_lease(repository):
+    assert (
+        repository.renew_run_lease(
+            uuid4(),
+        )
+        is False
+    )
+
+
+def test_claim_with_expired_run(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    expire_run_lease(repository, run_id)
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Run lease expired",
+    ):
+        repository.claim_file(
+            file_id=source_file.file_id,
+            target_id=target_id,
+            run_id=run_id,
+        )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+
+def test_finish_expired_run(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    expire_run_lease(repository, run_id)
+
+    before = get_run_state(repository, run_id)
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Run lease expired",
+    ):
+        repository.finish_run(
+            run_id,
+            status="completed",
+            discovered_count=0,
+            stored_count=0,
+            skipped_count=0,
+            failed_count=0,
+        )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == before
+    )
+
+
+def test_finish_attempt_with_expired_run(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    with pytest.raises(
+        InvalidRunError,
+        match="Run lease expired",
+    ):
+        repository.finish_attempt(
+            claim,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "running"
+    )
+
+
+def test_renew_file_lease_with_expired_run(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert repository.renew_lease(claim) is False
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "partial", "failed"],
+)
+def test_finish_run_clears_lease(
+    repository,
+    registered_file,
+    status,
+):
+    _, _, run_id = registered_file
+
+    before = get_run_state(repository, run_id)
+
+    repository.finish_run(
+        run_id,
+        status=status,
+        discovered_count=0,
+        stored_count=0,
+        skipped_count=0,
+        failed_count=0,
+    )
+
+    after = get_run_state(repository, run_id)
+
+    assert after[0] == status
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert after[3] is None
+    assert after[4] is not None
+
+    assert (
+        repository.renew_run_lease(
+            run_id,
+        )
+        is False
+    )
+
+    def test_recover_expired_run(
+        repository,
+        registered_file,
+    ):
+        _, target_id, run_id = registered_file
+
+        claim = claim_registered_file(
+            repository,
+            registered_file,
+        )
+
+        expire_run_lease(repository, run_id)
+
+        recovered = repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+        assert recovered == 1
+
+        run = get_run_state(repository, run_id)
+
+        assert run[0] == "abandoned"
+        assert run[3] is None
+        assert run[4] is not None
+
+        state = get_file_state(
+            repository,
+            registered_file,
+        )
+
+        assert state[0] == "retry_pending"
+        assert state[1] == 1
+        assert state[2] is None
+        assert state[3] is not None
+        assert state[4] is None
+
+        attempt = get_attempt_state(
+            repository,
+            claim,
+        )
+
+        assert attempt[0] == "abandoned"
+        assert attempt[1] is not None
+        assert attempt[2] == "RUN_LEASE_EXPIRED"
+        assert attempt[3] == "Ingestion run lease expired"
+        assert attempt[4] is True
+
+
+def test_recover_run_without_attempts(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    run = get_run_state(repository, run_id)
+
+    assert run[0] == "abandoned"
+    assert run[3] is None
+    assert run[4] is not None
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == before
+    )
+
+
+def test_recover_active_run(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 0
+    )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "running"
+    )
+
+
+def test_recover_run_with_active_file_lease(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() + INTERVAL '1 hour'
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (claim.file_id, claim.target_id),
+        )
+
+    expire_run_lease(repository, run_id)
+
+    # Individual recovery must not recover this file.
+    assert (
+        repository.recover_expired_attempts(
+            target_id=target_id,
+        )
+        == 0
+    )
+
+    # Run recovery must recover it.
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )[0]
+        == "retry_pending"
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "abandoned"
+    )
+
+
+def test_recover_run_preserves_stored_files(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        first,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    second = claim_registered_file(
+        repository,
+        additional_file,
+    )
+
+    stored_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == stored_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            first,
+        )[0]
+        == "stored"
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            additional_file,
+        )[0]
+        == "retry_pending"
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            second,
+        )[0]
+        == "abandoned"
+    )
+
+
+def test_recover_run_counters(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        first,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    claim_registered_file(
+        repository,
+        additional_file,
+    )
+
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.runs
+            SET discovered_count = 3
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        )
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    with repository._connect() as connection:
+        counters = connection.execute(
+            """
+            SELECT
+                discovered_count,
+                stored_count,
+                skipped_count,
+                failed_count,
+                error_message
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+    assert counters == (
+        3,
+        1,
+        0,
+        1,
+        "Ingestion run lease expired",
+    )
+
+
+def test_run_recovery_idempotence(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 0
+    )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )
+        == attempt_before
+    )
+
+
+def test_run_recovery_target_isolation(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=f"unrelated-{uuid4().hex}",
+        )
+        == 0
+    )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )[0]
+        == "running"
+    )
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [-1, 0, 1001],
+)
+def test_invalid_run_recovery_limit(
+    repository,
+    registered_file,
+    limit,
+):
+    _, target_id, _ = registered_file
+
+    with pytest.raises(ValueError):
+        repository.recover_expired_runs(
+            target_id=target_id,
+            limit=limit,
+        )
+
+
+def test_run_recovery_limit(
+    repository,
+    registered_file,
+):
+    _, target_id, first_run = registered_file
+
+    second_run = repository.create_run(
+        source=DataSource.GDELT,
+        target_id=target_id,
+    )
+
+    expire_run_lease(repository, first_run)
+    expire_run_lease(repository, second_run)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+            limit=1,
+        )
+        == 1
+    )
+
+    states = [
+        get_run_state(repository, first_run)[0],
+        get_run_state(repository, second_run)[0],
+    ]
+
+    assert sorted(states) == [
+        "abandoned",
+        "running",
+    ]
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+            limit=1,
+        )
+        == 1
+    )
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+            limit=1,
+        )
+        == 0
+    )
+
+
+def test_recover_expired_run(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    run = get_run_state(repository, run_id)
+
+    assert run[0] == "abandoned"
+    assert run[3] is None
+    assert run[4] is not None
+
+    state = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert state[0] == "retry_pending"
+    assert state[1] == 1
+    assert state[2] is None
+    assert state[3] is not None
+    assert state[4] is None
+
+    attempt = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    assert attempt[0] == "abandoned"
+    assert attempt[1] is not None
+    assert attempt[2] == "RUN_LEASE_EXPIRED"
+    assert attempt[3] == "Ingestion run lease expired"
+    assert attempt[4] is True
+
+
+def test_claim_after_run_recovery(
+    repository,
+    registered_file,
+):
+    source_file, target_id, first_run = registered_file
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, first_run)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    make_retry_eligible(repository, first_claim)
+
+    second_run = repository.create_run(
+        source=source_file.source,
+        target_id=target_id,
+    )
+
+    second_claim = repository.claim_file(
+        file_id=source_file.file_id,
+        target_id=target_id,
+        run_id=second_run,
+    )
+
+    assert second_claim is not None
+    assert second_claim.run_id == second_run
+    assert second_claim.attempt_number == 2
+
+    assert second_claim.attempt_id != first_claim.attempt_id
+
+    repository.finish_attempt(
+        second_claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    state = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert state[0] == "stored"
+    assert state[1] == 2
+    assert state[2] is not None
+    assert state[4] is None
+
+    assert (
+        get_attempt_state(
+            repository,
+            first_claim,
+        )[0]
+        == "abandoned"
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            second_claim,
+        )[0]
+        == "stored"
+    )
+
+    assert (
+        get_run_state(
+            repository,
+            first_run,
+        )[0]
+        == "abandoned"
+    )
+
+
+def test_stale_worker_after_run_recovery(
+    repository,
+    registered_file,
+):
+    source_file, target_id, first_run = registered_file
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, first_run)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    make_retry_eligible(repository, first_claim)
+
+    second_run = repository.create_run(
+        source=source_file.source,
+        target_id=target_id,
+    )
+
+    second_claim = repository.claim_file(
+        file_id=source_file.file_id,
+        target_id=target_id,
+        run_id=second_run,
+    )
+
+    assert second_claim is not None
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        second_claim,
+    )
+
+    # The abandoned worker cannot renew its run.
+    assert (
+        repository.renew_run_lease(
+            first_run,
+        )
+        is False
+    )
+
+    # The abandoned worker cannot renew its file.
+    assert (
+        repository.renew_lease(
+            first_claim,
+        )
+        is False
+    )
+
+    # The abandoned worker cannot complete its attempt.
+    with pytest.raises(
+        InvalidRunError,
+        match="Run is not active",
+    ):
+        repository.finish_attempt(
+            first_claim,
+            AttemptCompletion(
+                outcome=AttemptOutcome.STORED,
+            ),
+        )
+
+    # The new worker's state must remain unchanged.
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            second_claim,
+        )
+        == attempt_before
+    )
+
+    # The new worker remains authorized.
+    assert (
+        repository.renew_lease(
+            second_claim,
+        )
+        is True
+    )
+
+    repository.finish_attempt(
+        second_claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )[0]
+        == "stored"
+    )
+
+
+def test_run_recovery_rollback(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    second_claim = claim_registered_file(
+        repository,
+        additional_file,
+    )
+
+    ordered_claims = sorted(
+        [first_claim, second_claim],
+        key=lambda claim: claim.file_id,
+    )
+
+    corrupted_claim = ordered_claims[1]
+
+    # Introduce an inconsistent attempt counter.
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET attempt_count = attempt_count + 1
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (
+                corrupted_claim.file_id,
+                corrupted_claim.target_id,
+            ),
+        )
+
+    expire_run_lease(repository, run_id)
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    first_file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    second_file_before = get_file_state(
+        repository,
+        additional_file,
+    )
+
+    first_attempt_before = get_attempt_state(
+        repository,
+        first_claim,
+    )
+
+    second_attempt_before = get_attempt_state(
+        repository,
+        second_claim,
+    )
+
+    with pytest.raises(InvalidAttemptError):
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == first_file_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            additional_file,
+        )
+        == second_file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            first_claim,
+        )
+        == first_attempt_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            second_claim,
+        )
+        == second_attempt_before
+    )
+
+
+def test_concurrent_run_recovery(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    barrier = Barrier(2)
+
+    def recover():
+        barrier.wait(timeout=10)
+
+        return repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(recover) for _ in range(2)]
+
+        results = [future.result(timeout=15) for future in futures]
+
+    assert sorted(results) == [0, 1]
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )[0]
+        == "abandoned"
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )[0]
+        == "retry_pending"
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "abandoned"
+    )
+
+
+def test_concurrent_run_and_file_recovery(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    additional_file = register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    second_claim = claim_registered_file(
+        repository,
+        additional_file,
+    )
+
+    # Only the first file lease is expired.
+    expire_lease(repository, first_claim)
+
+    # The parent run is expired.
+    expire_run_lease(repository, run_id)
+
+    barrier = Barrier(2)
+
+    def recover_files():
+        barrier.wait(timeout=10)
+
+        return repository.recover_expired_attempts(
+            target_id=target_id,
+        )
+
+    def recover_runs():
+        barrier.wait(timeout=10)
+
+        return repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        file_future = executor.submit(recover_files)
+        run_future = executor.submit(recover_runs)
+
+        file_result = file_future.result(timeout=15)
+        run_result = run_future.result(timeout=15)
+
+    assert file_result in (0, 1)
+    assert run_result == 1
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )[0]
+        == "abandoned"
+    )
+
+    for file in (
+        registered_file,
+        additional_file,
+    ):
+        state = get_file_state(
+            repository,
+            file,
+        )
+
+        assert state[0] == "retry_pending"
+        assert state[1] == 1
+        assert state[4] is None
+
+    first_attempt = get_attempt_state(
+        repository,
+        first_claim,
+    )
+
+    second_attempt = get_attempt_state(
+        repository,
+        second_claim,
+    )
+
+    assert first_attempt[0] == "abandoned"
+    assert second_attempt[0] == "abandoned"
+
+    assert first_attempt[2] in (
+        "LEASE_EXPIRED",
+        "RUN_LEASE_EXPIRED",
+    )
+
+    assert second_attempt[2] == "RUN_LEASE_EXPIRED"
+
+    with repository._connect() as connection:
+        counters = connection.execute(
+            """
+            SELECT
+                stored_count,
+                skipped_count,
+                failed_count
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+    assert counters == (0, 0, 2)
+
+
+def test_concurrent_expired_run_renewal_and_recovery(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    barrier = Barrier(2)
+
+    def renew():
+        barrier.wait(timeout=10)
+
+        return repository.renew_run_lease(
+            run_id,
+        )
+
+    def recover():
+        barrier.wait(timeout=10)
+
+        return repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        renew_future = executor.submit(renew)
+        recover_future = executor.submit(recover)
+
+        renewed = renew_future.result(timeout=15)
+        recovered = recover_future.result(timeout=15)
+
+    # An expired run must never be renewed.
+    assert renewed is False
+
+    # SKIP LOCKED may temporarily skip the expired run.
+    assert recovered in (0, 1)
+
+    if recovered == 0:
+        # The renewal must not have modified any state.
+        assert (
+            get_run_state(
+                repository,
+                run_id,
+            )
+            == run_before
+        )
+
+        assert (
+            get_file_state(
+                repository,
+                registered_file,
+            )
+            == file_before
+        )
+
+        assert (
+            get_attempt_state(
+                repository,
+                claim,
+            )
+            == attempt_before
+        )
+
+    # Both concurrent transactions have now completed.
+    # A subsequent recovery must process any remaining run.
+    recovered_after = repository.recover_expired_runs(
+        target_id=target_id,
+    )
+
+    # Exactly one recovery must have occurred.
+    assert recovered + recovered_after == 1
+
+    run = get_run_state(
+        repository,
+        run_id,
+    )
+
+    assert run[0] == "abandoned"
+    assert run[3] is None
+
+    attempt = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    assert attempt[0] == "abandoned"
+    assert attempt[2] == "RUN_LEASE_EXPIRED"
+
+    file_state = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    assert file_state[0] == "retry_pending"
+    assert file_state[1] == 1
+    assert file_state[4] is None
+
+    # Recovery must remain idempotent.
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 0
+    )
+
+
+def test_concurrent_active_run_renewal_and_recovery(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    barrier = Barrier(2)
+
+    def renew():
+        barrier.wait(timeout=10)
+
+        return repository.renew_run_lease(
+            run_id,
+        )
+
+    def recover():
+        barrier.wait(timeout=10)
+
+        return repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        renew_future = executor.submit(renew)
+        recover_future = executor.submit(recover)
+
+        renewed = renew_future.result(timeout=15)
+        recovered = recover_future.result(timeout=15)
+
+    assert renewed is True
+    assert recovered == 0
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )[0]
+        == "running"
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )
+        == attempt_before
+    )
+
+
+def test_run_recovery_skips_locked_expired_run(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_run_lease(repository, run_id)
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    # Explicitly lock the expired run.
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            SELECT run_id
+            FROM ingestion.runs
+            WHERE run_id = %s
+            FOR UPDATE
+            """,
+            (run_id,),
+        ).fetchone()
+
+        # Recovery uses a separate database connection.
+        recovered = repository.recover_expired_runs(
+            target_id=target_id,
+        )
+
+        assert recovered == 0
+
+    # The lock has been released.
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )
+        == attempt_before
+    )
+
+    # The expired run can now be recovered.
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )[0]
+        == "abandoned"
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )[0]
+        == "retry_pending"
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )[0]
+        == "abandoned"
+    )
+
+
+def wait_for_blocked_transaction(
+    connection,
+    *,
+    timeout: float = 3.0,
+) -> None:
+    """Wait until another transaction is blocked by this connection."""
+
+    blocker_pid = connection.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+    deadline = monotonic() + timeout
+
+    while monotonic() < deadline:
+        # Refresh PostgreSQL activity information without
+        # committing the transaction or releasing its locks.
+        connection.execute("SELECT pg_stat_clear_snapshot()")
+
+        blocked = connection.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_stat_activity AS a
+                WHERE a.pid <> pg_backend_pid()
+                    AND %s = ANY(pg_blocking_pids(a.pid))
+            )
+            """,
+            (blocker_pid,),
+        ).fetchone()[0]
+
+        if blocked:
+            return
+
+        sleep(0.02)
+
+    raise AssertionError(
+        f"No transaction was blocked by backend {blocker_pid} within {timeout} seconds"
+    )
+
+
+def test_run_renewal_expires_during_lock_wait(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    # Configure a short but initially valid lease.
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.runs
+            SET last_heartbeat_at = clock_timestamp(),
+                lease_expires_at =
+                    clock_timestamp() + INTERVAL '5 seconds'
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        )
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with repository._connect() as connection:
+            # Prevent the renewal from acquiring the run lock.
+            connection.execute(
+                """
+                SELECT run_id
+                FROM ingestion.runs
+                WHERE run_id = %s
+                FOR UPDATE
+                """,
+                (run_id,),
+            ).fetchone()
+
+            future = executor.submit(
+                repository.renew_run_lease,
+                run_id,
+            )
+
+            # Verify that the worker is genuinely blocked.
+            wait_for_blocked_transaction(connection)
+
+            # The lease must still be valid at this point.
+            active = connection.execute(
+                """
+                SELECT lease_expires_at > clock_timestamp()
+                FROM ingestion.runs
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            ).fetchone()[0]
+
+            assert active is True
+            assert not future.done()
+
+            # Keep the lock until the lease expires naturally.
+            connection.execute(
+                """
+                SELECT pg_sleep(
+                    GREATEST(
+                        0,
+                        EXTRACT(
+                            EPOCH FROM (
+                                lease_expires_at
+                                - clock_timestamp()
+                            )
+                        )
+                    )::double precision + 0.1
+                )
+                FROM ingestion.runs
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            )
+
+            expired = connection.execute(
+                """
+                SELECT lease_expires_at <= clock_timestamp()
+                FROM ingestion.runs
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            ).fetchone()[0]
+
+            assert expired is True
+            assert not future.done()
+
+        # The blocking transaction has released its lock.
+        renewed = future.result(timeout=10)
+
+    # The worker must not resurrect an expired lease.
+    assert renewed is False
+
+    # A rejected renewal must not modify the run.
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+
+def set_short_run_lease(
+    repository,
+    run_id,
+):
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.runs
+            SET last_heartbeat_at = clock_timestamp(),
+                lease_expires_at =
+                    clock_timestamp() + INTERVAL '5 seconds'
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        )
+
+
+def set_short_file_lease(
+    repository,
+    claim,
+):
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET lease_expires_at =
+                clock_timestamp() + INTERVAL '5 seconds'
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (claim.file_id, claim.target_id),
+        )
+
+
+def wait_until_lease_expires(
+    connection,
+    lease_expires_at,
+):
+    active = connection.execute(
+        """
+        SELECT %s::TIMESTAMPTZ > clock_timestamp()
+        """,
+        (lease_expires_at,),
+    ).fetchone()[0]
+
+    assert active is True
+
+    connection.execute(
+        """
+        SELECT pg_sleep(
+            GREATEST(
+                0,
+                EXTRACT(
+                    EPOCH FROM (
+                        %s::TIMESTAMPTZ - clock_timestamp()
+                    )
+                )
+            )::double precision + 0.1
+        )
+        """,
+        (lease_expires_at,),
+    )
+
+    expired = connection.execute(
+        """
+        SELECT %s::TIMESTAMPTZ <= clock_timestamp()
+        """,
+        (lease_expires_at,),
+    ).fetchone()[0]
+
+    assert expired is True
+
+
+def lock_registered_file(
+    connection,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    row = connection.execute(
+        """
+        SELECT file_id
+        FROM ingestion.files
+        WHERE file_id = %s
+            AND target_id = %s
+        FOR UPDATE
+        """,
+        (source_file.file_id, target_id),
+    ).fetchone()
+
+    assert row is not None
+
+
+def test_claim_expires_during_lock_wait(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    set_short_run_lease(repository, run_id)
+
+    run_before = get_run_state(repository, run_id)
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with repository._connect() as connection:
+            lock_registered_file(
+                connection,
+                registered_file,
+            )
+
+            future = executor.submit(
+                repository.claim_file,
+                file_id=source_file.file_id,
+                target_id=target_id,
+                run_id=run_id,
+            )
+
+            wait_for_blocked_transaction(connection)
+
+            assert not future.done()
+
+            wait_until_lease_expires(
+                connection,
+                run_before[3],
+            )
+
+            assert not future.done()
+
+        with pytest.raises(InvalidRunError):
+            future.result(timeout=10)
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    with repository._connect() as connection:
+        attempt_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM ingestion.attempts
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()[0]
+
+    assert attempt_count == 0
+
+
+@pytest.mark.parametrize(
+    "expired_lease",
+    ["run", "file"],
+)
+def test_finish_attempt_expires_during_lock_wait(
+    repository,
+    registered_file,
+    expired_lease,
+):
+    _, _, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    if expired_lease == "run":
+        set_short_run_lease(repository, run_id)
+        expected_error = InvalidRunError
+    else:
+        set_short_file_lease(repository, claim)
+        expected_error = InvalidAttemptError
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    lease_expires_at = run_before[3] if expired_lease == "run" else file_before[4]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with repository._connect() as connection:
+            lock_registered_file(
+                connection,
+                registered_file,
+            )
+
+            future = executor.submit(
+                repository.finish_attempt,
+                claim,
+                AttemptCompletion(
+                    outcome=AttemptOutcome.STORED,
+                ),
+            )
+
+            wait_for_blocked_transaction(connection)
+
+            wait_until_lease_expires(
+                connection,
+                lease_expires_at,
+            )
+
+            assert not future.done()
+
+        with pytest.raises(expected_error):
+            future.result(timeout=10)
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )
+        == attempt_before
+    )
+
+
+@pytest.mark.parametrize(
+    "expired_lease",
+    ["run", "file"],
+)
+def test_file_renewal_expires_during_lock_wait(
+    repository,
+    registered_file,
+    expired_lease,
+):
+    _, _, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    if expired_lease == "run":
+        set_short_run_lease(repository, run_id)
+    else:
+        set_short_file_lease(repository, claim)
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    file_before = get_file_state(
+        repository,
+        registered_file,
+    )
+
+    attempt_before = get_attempt_state(
+        repository,
+        claim,
+    )
+
+    lease_expires_at = run_before[3] if expired_lease == "run" else file_before[4]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with repository._connect() as connection:
+            lock_registered_file(
+                connection,
+                registered_file,
+            )
+
+            future = executor.submit(
+                repository.renew_lease,
+                claim,
+            )
+
+            wait_for_blocked_transaction(connection)
+
+            wait_until_lease_expires(
+                connection,
+                lease_expires_at,
+            )
+
+            assert not future.done()
+
+        renewed = future.result(timeout=10)
+
+    assert renewed is False
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
+    )
+
+    assert (
+        get_file_state(
+            repository,
+            registered_file,
+        )
+        == file_before
+    )
+
+    assert (
+        get_attempt_state(
+            repository,
+            claim,
+        )
+        == attempt_before
+    )
+
+
+def test_finish_run_expires_during_lock_wait(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    set_short_run_lease(repository, run_id)
+
+    run_before = get_run_state(
+        repository,
+        run_id,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with repository._connect() as connection:
+            connection.execute(
+                """
+                SELECT run_id
+                FROM ingestion.runs
+                WHERE run_id = %s
+                FOR UPDATE
+                """,
+                (run_id,),
+            ).fetchone()
+
+            future = executor.submit(
+                repository.finish_run,
+                run_id,
+                status="completed",
+                discovered_count=0,
+                stored_count=0,
+                skipped_count=0,
+                failed_count=0,
+            )
+
+            wait_for_blocked_transaction(connection)
+
+            wait_until_lease_expires(
+                connection,
+                run_before[3],
+            )
+
+            assert not future.done()
+
+        with pytest.raises(InvalidRunError):
+            future.result(timeout=10)
+
+    assert (
+        get_run_state(
+            repository,
+            run_id,
+        )
+        == run_before
     )

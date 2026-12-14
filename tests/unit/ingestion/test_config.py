@@ -51,3 +51,52 @@ def test_invalid_heartbeat_interval(duration, heartbeat):
 def test_invalid_lease_configuration(field, value):
     with pytest.raises(ValidationError):
         IngestionSettings(**{field: value})
+
+
+def test_valid_run_lease_configuration():
+    settings = IngestionSettings(
+        run_lease_duration_seconds=900,
+        run_lease_heartbeat_seconds=60,
+        run_recovery_batch_size=100,
+    )
+
+    assert settings.run_lease_duration_seconds == 900
+    assert settings.run_lease_heartbeat_seconds == 60
+    assert settings.run_recovery_batch_size == 100
+
+
+@pytest.mark.parametrize(
+    ("duration", "heartbeat"),
+    [
+        (60, 60),
+        (60, 120),
+    ],
+)
+def test_invalid_run_heartbeat_interval(
+    duration,
+    heartbeat,
+):
+    with pytest.raises(ValidationError):
+        IngestionSettings(
+            run_lease_duration_seconds=duration,
+            run_lease_heartbeat_seconds=heartbeat,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("run_lease_duration_seconds", 0),
+        ("run_lease_heartbeat_seconds", 0),
+        ("run_recovery_batch_size", 0),
+        ("run_recovery_batch_size", 1001),
+    ],
+)
+def test_invalid_run_lease_configuration(
+    field,
+    value,
+):
+    with pytest.raises(ValidationError):
+        IngestionSettings(
+            **{field: value},
+        )

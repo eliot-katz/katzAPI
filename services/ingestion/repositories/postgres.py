@@ -11,7 +11,7 @@ from services.ingestion.exceptions import (
     InvalidRunError,
 )
 from services.ingestion.repositories.base import IngestionRepository
-from shared.contracts.ingestion import SourceFile
+from shared.contracts.ingestion import DataSource, SourceFile
 from shared.contracts.persistence import (
     AttemptClaim,
     AttemptCompletion,
@@ -40,22 +40,43 @@ class PostgresIngestionRepository(IngestionRepository):
     def create_run(
         self,
         *,
-        source: str,
+        source: DataSource,
         target_id: str,
     ) -> UUID:
+        """Create an ingestion run with an initial lease."""
         run_id = uuid4()
 
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO ingestion.runs (
+                    WITH lease_clock AS (
+                        SELECT clock_timestamp() AS lease_now
+                    )
+                    INSERT INTO ingestion.runs (
+                        run_id,
+                        source,
+                        target_id,
+                        started_at,
+                        status,
+                        last_heartbeat_at,
+                        lease_expires_at
+                    )
+                    SELECT
+                        %s,
+                        %s,
+                        %s,
+                        c.lease_now,
+                        'running',
+                        c.lease_now,
+                        c.lease_now + (%s * INTERVAL '1 second')
+                    FROM lease_clock AS c
+                    """,
+                (
                     run_id,
-                    source,
-                    target_id
-                )
-                VALUES (%s, %s, %s)
-                """,
-                (run_id, source, target_id),
+                    source.value,
+                    target_id,
+                    self.settings.run_lease_duration_seconds,
+                ),
             )
 
         return run_id
@@ -63,7 +84,7 @@ class PostgresIngestionRepository(IngestionRepository):
     def register_publication(
         self,
         *,
-        source: str,
+        source: DataSource,
         publication_timestamp: datetime,
     ) -> None:
         with self._connect() as connection:
@@ -81,7 +102,7 @@ class PostgresIngestionRepository(IngestionRepository):
                 DO UPDATE SET
                     last_discovered_at = NOW()
                 """,
-                (source, publication_timestamp),
+                (source.value, publication_timestamp),
             )
 
     def register_file(
@@ -170,8 +191,12 @@ class PostgresIngestionRepository(IngestionRepository):
         failed_count: int,
         error_message: str | None = None,
     ) -> None:
-        if status not in {"completed", "partial", "failed"}:
-            raise ValueError("Invalid final run status")
+        if status not in {
+            "completed",
+            "partial",
+            "failed",
+        }:
+            raise ValueError(f"Invalid final run status: {status}")
 
         with self._connect() as connection:
             run = connection.execute(
@@ -187,6 +212,12 @@ class PostgresIngestionRepository(IngestionRepository):
 
             if run is None:
                 raise InvalidRunError(f"Run not found or already finalized: {run_id}")
+
+            if not self._is_run_lease_active(
+                connection,
+                run_id,
+            ):
+                raise InvalidRunError(f"Run lease expired: {run_id}")
 
             active_attempt = connection.execute(
                 """
@@ -205,15 +236,17 @@ class PostgresIngestionRepository(IngestionRepository):
                 """
                 UPDATE ingestion.runs
                 SET
-                    finished_at = NOW(),
                     status = %s,
+                    finished_at = clock_timestamp(),
+                    lease_expires_at = NULL,
                     discovered_count = %s,
                     stored_count = %s,
                     skipped_count = %s,
                     failed_count = %s,
                     error_message = %s
                 WHERE run_id = %s
-                    AND status = 'running'
+                AND status = 'running'
+                AND lease_expires_at > clock_timestamp()
                 """,
                 (
                     status,
@@ -227,7 +260,7 @@ class PostgresIngestionRepository(IngestionRepository):
             )
 
             if cursor.rowcount != 1:
-                raise ValueError(f"Run not found or already finalized: {run_id}")
+                raise InvalidRunError(f"Unable to finalize active run: {run_id}")
 
     def claim_file(
         self,
@@ -255,8 +288,34 @@ class PostgresIngestionRepository(IngestionRepository):
             if run_status != "running":
                 raise InvalidRunError(f"Run is not active: {run_id}")
 
+            if not self._is_run_lease_active(
+                connection,
+                run_id,
+            ):
+                raise InvalidRunError(f"Run lease expired: {run_id}")
+
             if run_target != target_id:
                 raise InvalidRunError(f"Run target mismatch: {run_id}")
+
+            # Acquire the file lock before evaluating lease validity.
+            locked_file = connection.execute(
+                """
+                SELECT file_id
+                FROM ingestion.files
+                WHERE file_id = %s
+                    AND target_id = %s
+                    AND source = %s
+                FOR UPDATE
+                """,
+                (file_id, target_id, run_source),
+            ).fetchone()
+
+            # The run may have expired while waiting for the file lock.
+            if not self._is_run_lease_active(connection, run_id):
+                raise InvalidRunError(f"Run lease expired: {run_id}")
+
+            if locked_file is None:
+                return None
 
             file_row = connection.execute(
                 """
@@ -319,6 +378,10 @@ class PostgresIngestionRepository(IngestionRepository):
 
             attempt_id, started_at = attempt_row
 
+            # Roll back the claim if the run expired during attempt creation.
+            if not self._is_run_lease_active(connection, run_id):
+                raise InvalidRunError(f"Run lease expired: {run_id}")
+
             return AttemptClaim(
                 attempt_id=attempt_id,
                 attempt_number=attempt_number,
@@ -350,6 +413,12 @@ class PostgresIngestionRepository(IngestionRepository):
             if run is None:
                 raise InvalidRunError(f"Run is not active: {claim.run_id}")
 
+            if not self._is_run_lease_active(
+                connection,
+                claim.run_id,
+            ):
+                raise InvalidRunError(f"Run lease expired: {claim.run_id}")
+
             file_row = connection.execute(
                 """
                 SELECT status, attempt_count, lease_expires_at
@@ -363,6 +432,13 @@ class PostgresIngestionRepository(IngestionRepository):
 
             if file_row is None:
                 raise InvalidAttemptError(f"Unknown file: {claim.file_id}")
+
+            # Revalidate the parent run after acquiring the file lock.
+            if not self._is_run_lease_active(
+                connection,
+                claim.run_id,
+            ):
+                raise InvalidRunError(f"Run lease expired: {claim.run_id}")
 
             current_status, current_attempt, lease_expires_at = file_row
 
@@ -445,12 +521,18 @@ class PostgresIngestionRepository(IngestionRepository):
 
             if cursor.rowcount != 1:
                 raise InvalidAttemptError(f"Unable to finalize file: {claim.file_id}")
+            # Roll back both updates if the parent run has expired.
+            if not self._is_run_lease_active(
+                connection,
+                claim.run_id,
+            ):
+                raise InvalidRunError(f"Run lease expired: {claim.run_id}")
 
     def renew_lease(
         self,
         claim: AttemptClaim,
     ) -> bool:
-        """Renew the lease of an active ingestion attempt."""
+        """Renew an active attempt without reviving expired leases."""
 
         with self._connect() as connection:
             run = connection.execute(
@@ -468,18 +550,55 @@ class PostgresIngestionRepository(IngestionRepository):
             if run is None:
                 return False
 
+            if not self._is_run_lease_active(
+                connection,
+                claim.run_id,
+            ):
+                return False
+
+            # Acquire the file lock before evaluating its lease.
+            file_row = connection.execute(
+                """
+                SELECT status, attempt_count
+                FROM ingestion.files
+                WHERE file_id = %s
+                    AND target_id = %s
+                FOR UPDATE
+                """,
+                (claim.file_id, claim.target_id),
+            ).fetchone()
+
+            if file_row is None:
+                return False
+
+            current_status, current_attempt = file_row
+
+            if current_status != "in_progress" or current_attempt != claim.attempt_number:
+                return False
+
+            # The parent run may have expired during lock acquisition.
+            if not self._is_run_lease_active(
+                connection,
+                claim.run_id,
+            ):
+                return False
+
             cursor = connection.execute(
                 """
+                WITH lease_clock AS (
+                    SELECT clock_timestamp() AS lease_now
+                )
                 UPDATE ingestion.files AS f
                 SET
-                    lease_expires_at = clock_timestamp()
+                    lease_expires_at = c.lease_now
                         + (%s * INTERVAL '1 second'),
-                    updated_at = clock_timestamp()
+                    updated_at = c.lease_now
+                FROM lease_clock AS c
                 WHERE f.file_id = %s
                     AND f.target_id = %s
                     AND f.status = 'in_progress'
                     AND f.attempt_count = %s
-                    AND f.lease_expires_at > clock_timestamp()
+                    AND f.lease_expires_at > c.lease_now
                     AND EXISTS (
                         SELECT 1
                         FROM ingestion.attempts AS a
@@ -490,6 +609,14 @@ class PostgresIngestionRepository(IngestionRepository):
                             AND a.run_id = %s
                             AND a.outcome = 'running'
                     )
+                    AND EXISTS (
+                        SELECT 1
+                        FROM ingestion.runs AS r
+                        WHERE r.run_id = %s
+                            AND r.target_id = f.target_id
+                            AND r.status = 'running'
+                            AND r.lease_expires_at > c.lease_now
+                    )
                 """,
                 (
                     self.settings.lease_duration_seconds,
@@ -497,6 +624,7 @@ class PostgresIngestionRepository(IngestionRepository):
                     claim.target_id,
                     claim.attempt_number,
                     claim.attempt_id,
+                    claim.run_id,
                     claim.run_id,
                 ),
             )
@@ -525,7 +653,7 @@ class PostgresIngestionRepository(IngestionRepository):
                 WHERE target_id = %s
                     AND status = 'in_progress'
                     AND lease_expires_at <= clock_timestamp()
-                ORDER BY lease_expires_at, file_id
+                ORDER BY  file_id
                 LIMIT %s
                 FOR UPDATE SKIP LOCKED
                 """,
@@ -589,3 +717,314 @@ class PostgresIngestionRepository(IngestionRepository):
                 recovered_count += 1
 
             return recovered_count
+
+    def renew_run_lease(
+        self,
+        run_id: UUID,
+    ) -> bool:
+        """Renew an active run lease without reviving expired runs."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                    SELECT status
+                    FROM ingestion.runs
+                    WHERE run_id = %s
+                    FOR UPDATE
+                    """,
+                (run_id,),
+            ).fetchone()
+
+            if row is None:
+                return False
+
+            if row[0] != "running":
+                return False
+
+            result = connection.execute(
+                """
+                    WITH lease_clock AS (
+                        SELECT clock_timestamp() AS lease_now
+                    )
+                    UPDATE ingestion.runs AS r
+                    SET
+                        last_heartbeat_at = c.lease_now,
+                        lease_expires_at = c.lease_now
+                            + (%s * INTERVAL '1 second')
+                    FROM lease_clock AS c
+                    WHERE r.run_id = %s
+                    AND r.status = 'running'
+                    AND r.lease_expires_at > c.lease_now
+                    """,
+                (
+                    self.settings.run_lease_duration_seconds,
+                    run_id,
+                ),
+            )
+
+            return result.rowcount == 1
+
+    def _recover_run_attempts(
+        self,
+        connection: Connection,
+        *,
+        run_id: UUID,
+        target_id: str,
+    ) -> None:
+        """Abandon active attempts owned by an expired run."""
+
+        connection.execute(
+            """
+                SELECT f.file_id
+                FROM ingestion.files AS f
+                WHERE f.target_id = %s
+                    AND EXISTS (
+                        SELECT 1
+                        FROM ingestion.attempts AS a
+                        WHERE a.file_id = f.file_id
+                            AND a.target_id = f.target_id
+                            AND a.run_id = %s
+                            AND a.outcome = 'running'
+                    )
+                ORDER BY f.file_id
+                FOR UPDATE OF f
+                """,
+            (target_id, run_id),
+        ).fetchall()
+
+        # Re-read attempts after acquiring the file locks.
+        attempts = connection.execute(
+            """
+                SELECT
+                    a.attempt_id,
+                    a.file_id,
+                    a.attempt_number,
+                    f.status,
+                    f.attempt_count
+                FROM ingestion.attempts AS a
+                JOIN ingestion.files AS f
+                    ON f.file_id = a.file_id
+                    AND f.target_id = a.target_id
+                WHERE a.run_id = %s
+                    AND a.target_id = %s
+                    AND a.outcome = 'running'
+                ORDER BY a.file_id, a.attempt_id
+                """,
+            (run_id, target_id),
+        ).fetchall()
+
+        for (
+            attempt_id,
+            file_id,
+            attempt_number,
+            file_status,
+            current_attempt,
+        ) in attempts:
+            if file_status != "in_progress" or current_attempt != attempt_number:
+                raise InvalidAttemptError(f"Inconsistent active attempt: {attempt_id}")
+
+            attempt_cursor = connection.execute(
+                """
+                    UPDATE ingestion.attempts
+                    SET
+                        outcome = 'abandoned',
+                        finished_at = clock_timestamp(),
+                        error_code = 'RUN_LEASE_EXPIRED',
+                        error_message = 'Ingestion run lease expired',
+                        retryable = TRUE
+                    WHERE attempt_id = %s
+                        AND run_id = %s
+                        AND file_id = %s
+                        AND target_id = %s
+                        AND attempt_number = %s
+                        AND outcome = 'running'
+                    """,
+                (
+                    attempt_id,
+                    run_id,
+                    file_id,
+                    target_id,
+                    attempt_number,
+                ),
+            )
+
+            if attempt_cursor.rowcount != 1:
+                raise InvalidAttemptError(f"Unable to abandon attempt: {attempt_id}")
+
+            file_cursor = connection.execute(
+                """
+                    UPDATE ingestion.files
+                    SET
+                        status = 'retry_pending',
+                        lease_expires_at = NULL,
+                        updated_at = clock_timestamp(),
+                        next_retry_at = clock_timestamp()
+                            + (%s * INTERVAL '1 second'),
+                        last_error = 'Ingestion run lease expired'
+                    WHERE file_id = %s
+                        AND target_id = %s
+                        AND status = 'in_progress'
+                        AND attempt_count = %s
+                    """,
+                (
+                    self.settings.lease_recovery_delay_seconds,
+                    file_id,
+                    target_id,
+                    attempt_number,
+                ),
+            )
+
+            if file_cursor.rowcount != 1:
+                raise InvalidAttemptError(f"Unable to recover file: {file_id}")
+
+    def recover_expired_runs(
+        self,
+        *,
+        target_id: str,
+        limit: int = 100,
+    ) -> int:
+        """Recover expired runs using one transaction per run."""
+
+        if not 1 <= limit <= 1000:
+            raise ValueError("Recovery limit must be between 1 and 1000")
+
+        recovered_count = 0
+
+        for _ in range(limit):
+            with self._connect() as connection:
+                run = connection.execute(
+                    """
+                    SELECT run_id
+                    FROM ingestion.runs
+                    WHERE target_id = %s
+                        AND status = 'running'
+                        AND lease_expires_at <= clock_timestamp()
+                    ORDER BY lease_expires_at, run_id
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (target_id,),
+                ).fetchone()
+
+                if run is None:
+                    break
+
+                run_id = run[0]
+
+                if self._is_run_lease_active(
+                    connection,
+                    run_id,
+                ):
+                    continue
+
+                self._recover_run_attempts(
+                    connection,
+                    run_id=run_id,
+                    target_id=target_id,
+                )
+
+                self._finalize_abandoned_run(
+                    connection,
+                    run_id=run_id,
+                    target_id=target_id,
+                )
+
+            recovered_count += 1
+
+        return recovered_count
+
+    def _finalize_abandoned_run(
+        self,
+        connection: Connection,
+        *,
+        run_id: UUID,
+        target_id: str,
+    ) -> None:
+        """Reconstruct attempt counters and abandon a run."""
+
+        counters = connection.execute(
+            """
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE outcome = 'stored'
+                    ),
+                    COUNT(*) FILTER (
+                        WHERE outcome = 'skipped'
+                    ),
+                    COUNT(*) FILTER (
+                        WHERE outcome IN (
+                            'download_failed',
+                            'storage_failed',
+                            'abandoned'
+                        )
+                    ),
+                    COUNT(*) FILTER (
+                        WHERE outcome = 'running'
+                    )
+                FROM ingestion.attempts
+                WHERE run_id = %s
+                """,
+            (run_id,),
+        ).fetchone()
+
+        if counters is None:
+            raise InvalidRunError(f"Unable to reconstruct run counters: {run_id}")
+
+        (
+            stored_count,
+            skipped_count,
+            failed_count,
+            active_count,
+        ) = counters
+
+        if active_count != 0:
+            raise InvalidRunError(f"Run still contains active attempts: {run_id}")
+
+        cursor = connection.execute(
+            """
+                UPDATE ingestion.runs
+                SET
+                    status = 'abandoned',
+                    finished_at = clock_timestamp(),
+                    lease_expires_at = NULL,
+                    stored_count = %s,
+                    skipped_count = %s,
+                    failed_count = %s,
+                    error_message = 'Ingestion run lease expired'
+                WHERE run_id = %s
+                    AND target_id = %s
+                    AND status = 'running'
+                    AND lease_expires_at <= clock_timestamp()
+                """,
+            (
+                stored_count,
+                skipped_count,
+                failed_count,
+                run_id,
+                target_id,
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            raise InvalidRunError(f"Unable to abandon run: {run_id}")
+
+    @staticmethod
+    def _is_run_lease_active(
+        connection,
+        run_id: UUID,
+    ) -> bool:
+        """Check run lease validity using the database clock.
+
+        The caller must already hold a lock on the run row.
+        """
+        row = connection.execute(
+            """
+            SELECT
+                status = 'running'
+                AND lease_expires_at > clock_timestamp()
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+        return row is not None and row[0] is True
