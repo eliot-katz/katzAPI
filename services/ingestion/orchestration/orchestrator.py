@@ -5,12 +5,16 @@ from pathlib import Path
 from services.ingestion.collectors.base import BaseCollector
 from services.ingestion.config import IngestionSettings
 from services.ingestion.exceptions import (
+    DiscoveryError,
     DownloadError,
     InvalidAttemptError,
     StorageConflictError,
     StorageError,
 )
 from services.ingestion.orchestration.context import RunContext
+from services.ingestion.orchestration.heartbeat import (
+    HeartbeatWorker,
+)
 from services.ingestion.orchestration.outcomes import (
     FileProcessingOutcome,
 )
@@ -46,6 +50,72 @@ class IngestionOrchestrator:
         self.settings = settings
         self.target = target
         self.source = source
+
+    @staticmethod
+    def _check_heartbeats(
+        *heartbeats: HeartbeatWorker | None,
+    ) -> None:
+        """Raise if any associated heartbeat has failed."""
+
+        for heartbeat in heartbeats:
+            if heartbeat is not None:
+                heartbeat.check()
+
+    def run(self) -> int:
+        """Execute a complete ingestion run under active leases."""
+
+        context = self.start_run()
+
+        run_heartbeat = self._create_run_heartbeat(context)
+
+        try:
+            with run_heartbeat:
+                self._check_heartbeats(run_heartbeat)
+
+                try:
+                    batches = self.discover(
+                        context,
+                        run_heartbeat=run_heartbeat,
+                    )
+
+                except DiscoveryError as error:
+                    self._check_heartbeats(run_heartbeat)
+
+                    context.discovery_failed = True
+                    context.error_message = str(error) or "Source discovery failed"
+
+                    batches = []
+
+                    logger.warning(
+                        "Source discovery failed: run_id=%s error=%s",
+                        context.run_id,
+                        type(error).__name__,
+                    )
+
+                for batch in batches:
+                    for source_file in batch.files:
+                        self._check_heartbeats(run_heartbeat)
+
+                        self.process_file(
+                            context,
+                            source_file,
+                            run_heartbeat=run_heartbeat,
+                        )
+
+                self._check_heartbeats(run_heartbeat)
+
+            self._check_heartbeats(run_heartbeat)
+
+            return self.finish_run(context)
+
+        except Exception:
+            logger.exception(
+                "Ingestion execution interrupted: run_id=%s target=%s",
+                context.run_id,
+                context.target_id,
+            )
+
+            raise
 
     def recover(self) -> tuple[int, int]:
         """Recover abandoned runs and expired file attempts."""
@@ -95,13 +165,19 @@ class IngestionOrchestrator:
     def discover(
         self,
         context: RunContext,
+        *,
+        run_heartbeat: HeartbeatWorker | None = None,
     ) -> list[PublicationBatch]:
         """Discover and register source publications and files."""
 
         if context.target_id != self.target.target_id:
             raise ValueError("Run target mismatch")
 
+        self._check_heartbeats(run_heartbeat)
+
         batches = self.collector.discover_latest()
+
+        self._check_heartbeats(run_heartbeat)
 
         for batch in batches:
             if batch.source != self.source:
@@ -112,18 +188,26 @@ class IngestionOrchestrator:
         context.missing_count = sum(len(batch.missing_datasets) for batch in batches)
 
         for batch in batches:
+            self._check_heartbeats(run_heartbeat)
+
             self.repository.register_publication(
                 source=batch.source,
                 publication_timestamp=batch.publication_timestamp,
             )
 
+            self._check_heartbeats(run_heartbeat)
+
             for source_file in batch.files:
+                self._check_heartbeats(run_heartbeat)
+
                 self.repository.register_file(
                     source_file,
                     target_id=self.target.target_id,
                     storage_backend=self.target.backend,
                     storage_bucket=self.target.bucket,
                 )
+
+                self._check_heartbeats(run_heartbeat)
 
         logger.info(
             "Discovery completed: run_id=%s publications=%d files=%d missing=%d",
@@ -238,15 +322,35 @@ class IngestionOrchestrator:
         self,
         source_file: SourceFile,
         claim: AttemptClaim,
+        *,
+        run_heartbeat: HeartbeatWorker | None = None,
+        attempt_heartbeat: HeartbeatWorker | None = None,
     ) -> tuple[AttemptCompletion, Path | None]:
-        """Download and store an archive under an active claim."""
+        """Download and store an archive under active leases."""
 
         archive_path: Path | None = None
 
         try:
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
             self._ensure_attempt_ownership(claim)
 
-            if self.storage.exists(source_file):
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
+            object_exists = self.storage.exists(source_file)
+
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
+            if object_exists:
                 return (
                     AttemptCompletion(
                         outcome=AttemptOutcome.SKIPPED,
@@ -259,11 +363,26 @@ class IngestionOrchestrator:
                 self._attempt_directory(claim),
             )
 
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
             self._ensure_attempt_ownership(claim)
+
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
 
             created = self.storage.store(
                 source_file,
                 archive_path,
+            )
+
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
             )
 
             outcome = AttemptOutcome.STORED if created else AttemptOutcome.SKIPPED
@@ -274,9 +393,19 @@ class IngestionOrchestrator:
             )
 
         except DownloadError as error:
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
             return self._download_failure(error), archive_path
 
         except StorageError as error:
+            self._check_heartbeats(
+                run_heartbeat,
+                attempt_heartbeat,
+            )
+
             return self._storage_failure(error), archive_path
 
     def _cleanup_archive(
@@ -302,6 +431,8 @@ class IngestionOrchestrator:
         self,
         context: RunContext,
         source_file: SourceFile,
+        *,
+        run_heartbeat: HeartbeatWorker | None = None,
     ) -> FileProcessingOutcome:
         """Process one registered source file."""
 
@@ -314,22 +445,38 @@ class IngestionOrchestrator:
         if context.processed_count >= context.discovered_count:
             raise ValueError("No remaining discovered files")
 
+        self._check_heartbeats(run_heartbeat)
+
         claim = self.repository.claim_file(
             file_id=source_file.file_id,
             target_id=context.target_id,
             run_id=context.run_id,
         )
 
+        self._check_heartbeats(run_heartbeat)
+
         if claim is None:
             outcome = self._process_unclaimed_file(source_file)
+
+            self._check_heartbeats(run_heartbeat)
 
             context.record_outcome(outcome)
 
             return outcome
 
-        completion, archive_path = self._execute_attempt(
-            source_file,
-            claim,
+        attempt_heartbeat = self._create_attempt_heartbeat(claim)
+
+        with attempt_heartbeat:
+            completion, archive_path = self._execute_attempt(
+                source_file,
+                claim,
+                run_heartbeat=run_heartbeat,
+                attempt_heartbeat=attempt_heartbeat,
+            )
+
+        self._check_heartbeats(
+            run_heartbeat,
+            attempt_heartbeat,
         )
 
         self.repository.finish_attempt(
@@ -382,3 +529,29 @@ class IngestionOrchestrator:
             return FileProcessingOutcome.FAILED
 
         return FileProcessingOutcome.DEFERRED
+
+    def _create_run_heartbeat(
+        self,
+        context: RunContext,
+    ) -> HeartbeatWorker:
+        """Create a heartbeat for an active ingestion run."""
+
+        return HeartbeatWorker(
+            name=f"run-heartbeat-{context.run_id}",
+            renew=lambda: self.repository.renew_run_lease(context.run_id),
+            interval_seconds=(self.settings.run_lease_heartbeat_seconds),
+            shutdown_timeout_seconds=(self.settings.heartbeat_shutdown_timeout_seconds),
+        )
+
+    def _create_attempt_heartbeat(
+        self,
+        claim: AttemptClaim,
+    ) -> HeartbeatWorker:
+        """Create a heartbeat for an active file attempt."""
+
+        return HeartbeatWorker(
+            name=f"file-heartbeat-{claim.attempt_id}",
+            renew=lambda: self.repository.renew_lease(claim),
+            interval_seconds=(self.settings.lease_heartbeat_seconds),
+            shutdown_timeout_seconds=(self.settings.heartbeat_shutdown_timeout_seconds),
+        )

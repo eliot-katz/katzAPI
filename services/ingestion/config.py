@@ -95,6 +95,11 @@ class IngestionSettings(BaseSettings):
         le=1000,
     )
 
+    heartbeat_shutdown_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+    )
+
     environment: str = "dev"
 
     @model_validator(mode="after")

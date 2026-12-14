@@ -50,3 +50,19 @@ class InvalidRunError(RepositoryError):
 
 class InvalidAttemptError(RepositoryError):
     """The ingestion attempt is no longer valid."""
+
+
+class HeartbeatError(IngestionError):
+    """Base exception for heartbeat failures."""
+
+
+class LeaseLostError(HeartbeatError):
+    """The worker no longer owns the associated lease."""
+
+
+class HeartbeatRenewalError(HeartbeatError):
+    """Lease ownership could not be confirmed."""
+
+
+class HeartbeatShutdownError(HeartbeatError):
+    """The heartbeat worker could not be stopped safely."""

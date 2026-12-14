@@ -1,17 +1,25 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock, call
+from threading import Event
+from unittest.mock import MagicMock, Mock, call
 from uuid import uuid4
 
 import pytest
 
 from services.ingestion.config import IngestionSettings
 from services.ingestion.exceptions import (
+    DiscoveryError,
     DownloadError,
+    HeartbeatRenewalError,
+    HeartbeatShutdownError,
     InvalidAttemptError,
+    LeaseLostError,
     StorageConflictError,
     StorageError,
 )
 from services.ingestion.orchestration.context import RunContext
+from services.ingestion.orchestration.heartbeat import (
+    HeartbeatWorker,
+)
 from services.ingestion.orchestration.orchestrator import (
     IngestionOrchestrator,
 )
@@ -582,3 +590,625 @@ def test_preserve_archive_after_upload(
 
     assert result == FileProcessingOutcome.STORED
     assert archive_path.exists()
+
+
+@pytest.fixture
+def attempt_heartbeat(orchestrator, monkeypatch):
+    worker = MagicMock(spec=HeartbeatWorker)
+
+    worker.__enter__.return_value = worker
+    worker.__exit__.return_value = None
+
+    monkeypatch.setattr(
+        orchestrator,
+        "_create_attempt_heartbeat",
+        Mock(return_value=worker),
+    )
+
+    return worker
+
+
+def test_attempt_heartbeat_stops_before_finalization(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, claim, _ = processing_context
+
+    def finish_attempt(saved_claim, completion):
+        attempt_heartbeat.__exit__.assert_called_once()
+
+        assert saved_claim == claim
+        assert completion.outcome == AttemptOutcome.STORED
+
+    orchestrator.repository.finish_attempt.side_effect = finish_attempt
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.STORED
+
+    attempt_heartbeat.__enter__.assert_called_once()
+    attempt_heartbeat.__exit__.assert_called_once()
+
+
+def test_attempt_heartbeat_lost_during_download(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, _, archive_path = processing_context
+
+    def download(*args, **kwargs):
+        attempt_heartbeat.check.side_effect = LeaseLostError("File lease lost")
+
+        return archive_path
+
+    orchestrator.collector.download.side_effect = download
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+    attempt_heartbeat.__exit__.assert_called_once()
+
+    assert context.processed_count == 0
+    assert archive_path.exists()
+
+
+def test_attempt_heartbeat_lost_during_upload(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, _, archive_path = processing_context
+
+    def store(*args, **kwargs):
+        attempt_heartbeat.check.side_effect = LeaseLostError("File lease lost")
+
+        return True
+
+    orchestrator.storage.store.side_effect = store
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    orchestrator.storage.store.assert_called_once()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+    assert context.processed_count == 0
+    assert archive_path.exists()
+
+
+def test_attempt_heartbeat_renewal_error(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, _, _ = processing_context
+
+    attempt_heartbeat.check.side_effect = HeartbeatRenewalError("Database unavailable")
+
+    with pytest.raises(HeartbeatRenewalError):
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+    assert context.processed_count == 0
+
+
+def test_attempt_heartbeat_shutdown_failure(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, _, archive_path = processing_context
+
+    attempt_heartbeat.__exit__.side_effect = HeartbeatShutdownError("Shutdown timed out")
+
+    with pytest.raises(HeartbeatShutdownError):
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    orchestrator.storage.store.assert_called_once()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+    assert context.processed_count == 0
+    assert archive_path.exists()
+
+
+def test_run_heartbeat_lost_before_claim(
+    orchestrator,
+    source_file,
+    processing_context,
+):
+    context, _, _ = processing_context
+
+    run_heartbeat = Mock(spec=HeartbeatWorker)
+
+    run_heartbeat.check.side_effect = LeaseLostError("Run lease lost")
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.process_file(
+            context,
+            source_file,
+            run_heartbeat=run_heartbeat,
+        )
+
+    orchestrator.repository.claim_file.assert_not_called()
+    orchestrator.collector.download.assert_not_called()
+
+    assert context.processed_count == 0
+
+
+def test_run_heartbeat_lost_during_download(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+):
+    context, _, archive_path = processing_context
+
+    run_heartbeat = Mock(spec=HeartbeatWorker)
+
+    def download(*args, **kwargs):
+        run_heartbeat.check.side_effect = LeaseLostError("Run lease lost")
+
+        return archive_path
+
+    orchestrator.collector.download.side_effect = download
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.process_file(
+            context,
+            source_file,
+            run_heartbeat=run_heartbeat,
+        )
+
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+
+    attempt_heartbeat.__exit__.assert_called_once()
+
+    assert context.processed_count == 0
+
+
+def test_real_heartbeat_during_download(
+    orchestrator,
+    source_file,
+    processing_context,
+    monkeypatch,
+):
+    context, claim, archive_path = processing_context
+
+    download_started = Event()
+    heartbeat_renewed = Event()
+
+    def renew():
+        if download_started.is_set():
+            heartbeat_renewed.set()
+
+        return True
+
+    worker = HeartbeatWorker(
+        name="test-attempt",
+        renew=renew,
+        interval_seconds=0.01,
+    )
+
+    monkeypatch.setattr(
+        orchestrator,
+        "_create_attempt_heartbeat",
+        Mock(return_value=worker),
+    )
+
+    def download(*args, **kwargs):
+        download_started.set()
+
+        assert heartbeat_renewed.wait(timeout=3)
+
+        return archive_path
+
+    orchestrator.collector.download.side_effect = download
+
+    def finish_attempt(saved_claim, completion):
+        assert not worker.is_running
+        assert saved_claim == claim
+
+    orchestrator.repository.finish_attempt.side_effect = finish_attempt
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.STORED
+    assert heartbeat_renewed.is_set()
+    assert not worker.is_running
+    assert not worker.failed
+
+
+@pytest.fixture
+def run_heartbeat(orchestrator, monkeypatch):
+    worker = MagicMock(spec=HeartbeatWorker)
+
+    worker.__enter__.return_value = worker
+    worker.__exit__.return_value = None
+
+    monkeypatch.setattr(
+        orchestrator,
+        "_create_run_heartbeat",
+        Mock(return_value=worker),
+    )
+
+    return worker
+
+
+def test_run_completed(
+    orchestrator,
+    batch,
+    processing_context,
+    run_heartbeat,
+):
+    context, claim, archive_path = processing_context
+
+    complete_batch = batch.model_copy(
+        update={
+            "expected_datasets": {
+                DatasetType.EVENTS,
+            },
+        },
+    )
+
+    orchestrator.collector.discover_latest.return_value = [
+        complete_batch,
+    ]
+
+    orchestrator.repository.reset_mock()
+
+    result = orchestrator.run()
+
+    assert result == 0
+
+    run_heartbeat.__enter__.assert_called_once()
+    run_heartbeat.__exit__.assert_called_once()
+
+    orchestrator.repository.finish_attempt.assert_called_once()
+
+    orchestrator.repository.finish_run.assert_called_once_with(
+        context.run_id,
+        status=RunStatus.COMPLETED,
+        discovered_count=1,
+        stored_count=1,
+        skipped_count=0,
+        failed_count=0,
+        error_message=None,
+    )
+
+    assert not archive_path.exists()
+
+
+def test_run_partial_manifest(
+    orchestrator,
+    batch,
+    processing_context,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = [
+        batch,
+    ]
+
+    result = orchestrator.run()
+
+    assert result == 1
+
+    kwargs = orchestrator.repository.finish_run.call_args.kwargs
+
+    assert kwargs["status"] == RunStatus.PARTIAL
+    assert kwargs["discovered_count"] == 1
+    assert kwargs["stored_count"] == 1
+    assert kwargs["failed_count"] == 0
+
+
+def test_run_discovery_failure(
+    orchestrator,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.side_effect = DiscoveryError("Manifest unavailable")
+
+    result = orchestrator.run()
+
+    assert result == 1
+
+    orchestrator.repository.claim_file.assert_not_called()
+
+    orchestrator.repository.finish_run.assert_called_once_with(
+        orchestrator.repository.create_run.return_value,
+        status=RunStatus.FAILED,
+        discovered_count=0,
+        stored_count=0,
+        skipped_count=0,
+        failed_count=0,
+        error_message="Manifest unavailable",
+    )
+
+    run_heartbeat.__exit__.assert_called_once()
+
+
+def test_run_empty_discovery(
+    orchestrator,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = []
+
+    assert orchestrator.run() == 1
+
+    orchestrator.repository.claim_file.assert_not_called()
+
+    kwargs = orchestrator.repository.finish_run.call_args.kwargs
+
+    assert kwargs["status"] == RunStatus.FAILED
+    assert kwargs["discovered_count"] == 0
+
+
+def test_run_heartbeat_stops_before_finalization(
+    orchestrator,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = []
+
+    def finish_run(*args, **kwargs):
+        run_heartbeat.__exit__.assert_called_once()
+
+    orchestrator.repository.finish_run.side_effect = finish_run
+
+    assert orchestrator.run() == 1
+
+    orchestrator.repository.finish_run.assert_called_once()
+
+
+def test_run_lease_lost_during_discovery(
+    orchestrator,
+    batch,
+    run_heartbeat,
+):
+    def discover_latest():
+        run_heartbeat.check.side_effect = LeaseLostError("Run lease lost")
+
+        return [batch]
+
+    orchestrator.collector.discover_latest.side_effect = discover_latest
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.run()
+
+    orchestrator.repository.register_publication.assert_not_called()
+    orchestrator.repository.register_file.assert_not_called()
+    orchestrator.repository.claim_file.assert_not_called()
+    orchestrator.repository.finish_run.assert_not_called()
+
+    run_heartbeat.__exit__.assert_called_once()
+
+
+def test_run_lease_lost_during_registration(
+    orchestrator,
+    batch,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = [
+        batch,
+    ]
+
+    def register_publication(*args, **kwargs):
+        run_heartbeat.check.side_effect = LeaseLostError("Run lease lost")
+
+    orchestrator.repository.register_publication.side_effect = register_publication
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.run()
+
+    orchestrator.repository.register_publication.assert_called_once()
+    orchestrator.repository.register_file.assert_not_called()
+    orchestrator.repository.claim_file.assert_not_called()
+    orchestrator.repository.finish_run.assert_not_called()
+
+
+def test_run_lease_lost_during_processing(
+    orchestrator,
+    batch,
+    processing_context,
+    run_heartbeat,
+):
+    _, _, archive_path = processing_context
+
+    orchestrator.collector.discover_latest.return_value = [
+        batch,
+    ]
+
+    def download(*args, **kwargs):
+        run_heartbeat.check.side_effect = LeaseLostError("Run lease lost")
+
+        return archive_path
+
+    orchestrator.collector.download.side_effect = download
+
+    with pytest.raises(LeaseLostError):
+        orchestrator.run()
+
+    orchestrator.storage.store.assert_not_called()
+    orchestrator.repository.finish_attempt.assert_not_called()
+    orchestrator.repository.finish_run.assert_not_called()
+
+    run_heartbeat.__exit__.assert_called_once()
+
+    assert archive_path.exists()
+
+
+def test_run_heartbeat_shutdown_failure(
+    orchestrator,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = []
+
+    run_heartbeat.__exit__.side_effect = HeartbeatShutdownError("Shutdown timed out")
+
+    with pytest.raises(HeartbeatShutdownError):
+        orchestrator.run()
+
+    orchestrator.repository.finish_run.assert_not_called()
+
+
+def test_run_repository_failure(
+    orchestrator,
+    batch,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = [
+        batch,
+    ]
+
+    orchestrator.repository.register_file.side_effect = RuntimeError("Database unavailable")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database unavailable",
+    ):
+        orchestrator.run()
+
+    orchestrator.repository.claim_file.assert_not_called()
+    orchestrator.repository.finish_run.assert_not_called()
+
+    run_heartbeat.__exit__.assert_called_once()
+
+
+def test_run_finalization_failure(
+    orchestrator,
+    run_heartbeat,
+):
+    orchestrator.collector.discover_latest.return_value = []
+
+    orchestrator.repository.finish_run.side_effect = RuntimeError("Database unavailable")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database unavailable",
+    ):
+        orchestrator.run()
+
+    run_heartbeat.__exit__.assert_called_once()
+
+    orchestrator.repository.finish_run.assert_called_once()
+
+
+def test_run_and_attempt_heartbeats_during_download(
+    orchestrator,
+    batch,
+    processing_context,
+    monkeypatch,
+):
+    _, _, archive_path = processing_context
+
+    orchestrator.collector.discover_latest.return_value = [
+        batch,
+    ]
+
+    download_started = Event()
+    run_renewed = Event()
+    attempt_renewed = Event()
+
+    def renew_run():
+        if download_started.is_set():
+            run_renewed.set()
+
+        return True
+
+    def renew_attempt():
+        if download_started.is_set():
+            attempt_renewed.set()
+
+        return True
+
+    run_worker = HeartbeatWorker(
+        name="test-run",
+        renew=renew_run,
+        interval_seconds=0.01,
+    )
+
+    attempt_worker = HeartbeatWorker(
+        name="test-attempt",
+        renew=renew_attempt,
+        interval_seconds=0.01,
+    )
+
+    monkeypatch.setattr(
+        orchestrator,
+        "_create_run_heartbeat",
+        Mock(return_value=run_worker),
+    )
+
+    monkeypatch.setattr(
+        orchestrator,
+        "_create_attempt_heartbeat",
+        Mock(return_value=attempt_worker),
+    )
+
+    def download(*args, **kwargs):
+        download_started.set()
+
+        assert run_renewed.wait(timeout=3)
+        assert attempt_renewed.wait(timeout=3)
+
+        return archive_path
+
+    orchestrator.collector.download.side_effect = download
+
+    def finish_attempt(*args, **kwargs):
+        assert run_worker.is_running
+        assert not attempt_worker.is_running
+
+    def finish_run(*args, **kwargs):
+        assert not run_worker.is_running
+        assert not attempt_worker.is_running
+
+    orchestrator.repository.finish_attempt.side_effect = finish_attempt
+
+    orchestrator.repository.finish_run.side_effect = finish_run
+
+    result = orchestrator.run()
+
+    # The fixture contains an incomplete publication.
+    assert result == 1
+
+    assert run_renewed.is_set()
+    assert attempt_renewed.is_set()
+
+    assert not run_worker.is_running
+    assert not attempt_worker.is_running
+
+    assert not run_worker.failed
+    assert not attempt_worker.failed
+
+    orchestrator.repository.finish_attempt.assert_called_once()
+    orchestrator.repository.finish_run.assert_called_once()

@@ -1,7 +1,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -11,6 +11,10 @@ from services.ingestion.config import IngestionSettings
 from services.ingestion.exceptions import (
     InvalidAttemptError,
     InvalidRunError,
+    LeaseLostError,
+)
+from services.ingestion.orchestration.heartbeat import (
+    HeartbeatWorker,
 )
 from services.ingestion.repositories.postgres import (
     PostgresIngestionRepository,
@@ -3380,3 +3384,411 @@ def test_finish_run_expires_during_lock_wait(
         )
         == run_before
     )
+
+
+def test_run_heartbeat_renews_postgres_lease(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    renewed = Event()
+
+    def get_lease_expiration():
+        with repository._connect() as connection:
+            return connection.execute(
+                """
+                SELECT lease_expires_at
+                FROM ingestion.runs
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            ).fetchone()[0]
+
+    initial_expiration = get_lease_expiration()
+
+    def renew():
+        result = repository.renew_run_lease(run_id)
+
+        if result:
+            renewed.set()
+
+        return result
+
+    worker = HeartbeatWorker(
+        name="integration-run",
+        renew=renew,
+        interval_seconds=0.1,
+    )
+
+    with worker:
+        assert renewed.wait(timeout=5)
+
+        worker.check()
+
+        assert get_lease_expiration() > initial_expiration
+
+    assert not worker.is_running
+    assert not worker.failed
+
+
+def test_attempt_heartbeat_renews_postgres_lease(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    renewed = Event()
+
+    def get_lease_expiration():
+        with repository._connect() as connection:
+            return connection.execute(
+                """
+                SELECT lease_expires_at
+                FROM ingestion.files
+                WHERE file_id = %s
+                  AND target_id = %s
+                """,
+                (claim.file_id, claim.target_id),
+            ).fetchone()[0]
+
+    initial_expiration = get_lease_expiration()
+
+    def renew():
+        result = repository.renew_lease(claim)
+
+        if result:
+            renewed.set()
+
+        return result
+
+    worker = HeartbeatWorker(
+        name="integration-attempt",
+        renew=renew,
+        interval_seconds=0.1,
+    )
+
+    with worker:
+        assert renewed.wait(timeout=5)
+
+        worker.check()
+
+        assert get_lease_expiration() > initial_expiration
+
+    assert not worker.is_running
+    assert not worker.failed
+
+
+def test_concurrent_postgres_heartbeats(
+    repository,
+    registered_file,
+):
+    _, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    run_renewed = Event()
+    attempt_renewed = Event()
+
+    def renew_run():
+        result = repository.renew_run_lease(run_id)
+
+        if result:
+            run_renewed.set()
+
+        return result
+
+    def renew_attempt():
+        result = repository.renew_lease(claim)
+
+        if result:
+            attempt_renewed.set()
+
+        return result
+
+    run_worker = HeartbeatWorker(
+        name="integration-run",
+        renew=renew_run,
+        interval_seconds=0.1,
+    )
+
+    attempt_worker = HeartbeatWorker(
+        name="integration-attempt",
+        renew=renew_attempt,
+        interval_seconds=0.1,
+    )
+
+    with run_worker, attempt_worker:
+        assert run_renewed.wait(timeout=5)
+        assert attempt_renewed.wait(timeout=5)
+
+        for _ in range(5):
+            run_renewed.clear()
+            attempt_renewed.clear()
+
+            assert (
+                repository.recover_expired_runs(
+                    target_id=target_id,
+                )
+                == 0
+            )
+
+            assert (
+                repository.recover_expired_attempts(
+                    target_id=target_id,
+                )
+                == 0
+            )
+
+            assert run_renewed.wait(timeout=5)
+            assert attempt_renewed.wait(timeout=5)
+
+            run_worker.check()
+            attempt_worker.check()
+
+    assert not run_worker.is_running
+    assert not attempt_worker.is_running
+
+    assert not run_worker.failed
+    assert not attempt_worker.failed
+
+
+def test_attempt_heartbeat_detects_expired_postgres_lease(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    rejected = Event()
+
+    expire_lease(repository, claim)
+
+    def renew():
+        result = repository.renew_lease(claim)
+
+        if not result:
+            rejected.set()
+
+        return result
+
+    worker = HeartbeatWorker(
+        name="expired-attempt",
+        renew=renew,
+        interval_seconds=0.1,
+    )
+
+    with pytest.raises(LeaseLostError):
+        with worker:
+            assert rejected.wait(timeout=5)
+
+    assert worker.failed
+    assert not worker.is_running
+
+
+def test_run_heartbeat_detects_expired_postgres_lease(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    rejected = Event()
+
+    expire_run_lease(repository, run_id)
+
+    def renew():
+        result = repository.renew_run_lease(run_id)
+
+        if not result:
+            rejected.set()
+
+        return result
+
+    worker = HeartbeatWorker(
+        name="expired-run",
+        renew=renew,
+        interval_seconds=0.1,
+    )
+
+    with pytest.raises(LeaseLostError):
+        with worker:
+            assert rejected.wait(timeout=5)
+
+    assert worker.failed
+    assert not worker.is_running
+
+
+def test_recovery_after_heartbeat_shutdown(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    run_renewed = Event()
+    attempt_renewed = Event()
+
+    def renew_run():
+        result = repository.renew_run_lease(run_id)
+
+        if result:
+            run_renewed.set()
+
+        return result
+
+    def renew_attempt():
+        result = repository.renew_lease(claim)
+
+        if result:
+            attempt_renewed.set()
+
+        return result
+
+    run_worker = HeartbeatWorker(
+        name="recovery-run",
+        renew=renew_run,
+        interval_seconds=0.1,
+    )
+
+    attempt_worker = HeartbeatWorker(
+        name="recovery-attempt",
+        renew=renew_attempt,
+        interval_seconds=0.1,
+    )
+
+    with run_worker, attempt_worker:
+        assert run_renewed.wait(timeout=5)
+        assert attempt_renewed.wait(timeout=5)
+
+    assert not run_worker.is_running
+    assert not attempt_worker.is_running
+
+    # Simulate the passage of time after a worker crash.
+    expire_run_lease(repository, run_id)
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    with repository._connect() as connection:
+        run = connection.execute(
+            """
+            SELECT status, lease_expires_at, finished_at
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+        file = connection.execute(
+            """
+            SELECT status, lease_expires_at, next_retry_at
+            FROM ingestion.files
+            WHERE file_id = %s
+              AND target_id = %s
+            """,
+            (source_file.file_id, target_id),
+        ).fetchone()
+
+        attempt = connection.execute(
+            """
+            SELECT outcome, error_code, retryable
+            FROM ingestion.attempts
+            WHERE attempt_id = %s
+            """,
+            (claim.attempt_id,),
+        ).fetchone()
+
+    assert run[0] == "abandoned"
+    assert run[1] is None
+    assert run[2] is not None
+
+    assert file[0] == "retry_pending"
+    assert file[1] is None
+    assert file[2] is not None
+
+    assert attempt[0] == "abandoned"
+    assert attempt[1] == "RUN_LEASE_EXPIRED"
+    assert attempt[2] is True
+
+    assert repository.renew_run_lease(run_id) is False
+    assert repository.renew_lease(claim) is False
+
+    assert (
+        repository.recover_expired_runs(
+            target_id=target_id,
+        )
+        == 0
+    )
+
+
+def test_postgres_heartbeat_stops_renewing(
+    repository,
+    registered_file,
+):
+    _, _, run_id = registered_file
+
+    renewed = Event()
+
+    def renew():
+        result = repository.renew_run_lease(run_id)
+
+        if result:
+            renewed.set()
+
+        return result
+
+    worker = HeartbeatWorker(
+        name="shutdown-run",
+        renew=renew,
+        interval_seconds=0.1,
+    )
+
+    with worker:
+        assert renewed.wait(timeout=5)
+
+    assert not worker.is_running
+
+    renewed.clear()
+
+    repository.finish_run(
+        run_id,
+        status="completed",
+        discovered_count=0,
+        stored_count=0,
+        skipped_count=0,
+        failed_count=0,
+    )
+
+    assert not renewed.wait(timeout=0.3)
+
+    with repository._connect() as connection:
+        state = connection.execute(
+            """
+            SELECT status, lease_expires_at, finished_at
+            FROM ingestion.runs
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+
+    assert state[0] == "completed"
+    assert state[1] is None
+    assert state[2] is not None
+
+    assert not worker.failed
