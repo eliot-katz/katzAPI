@@ -1,0 +1,123 @@
+from datetime import UTC, datetime
+from enum import StrEnum
+from uuid import UUID
+
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+
+class PersistentFileStatus(StrEnum):
+    DISCOVERED = "discovered"
+    IN_PROGRESS = "in_progress"
+    STORED = "stored"
+    RETRY_PENDING = "retry_pending"
+    FAILED = "failed"
+
+
+class AttemptOutcome(StrEnum):
+    RUNNING = "running"
+    STORED = "stored"
+    SKIPPED = "skipped"
+    DOWNLOAD_FAILED = "download_failed"
+    STORAGE_FAILED = "storage_failed"
+
+
+class RunStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
+class AttemptClaim(BaseModel):
+    attempt_id: int = Field(gt=0)
+    attempt_number: int = Field(gt=0)
+
+    file_id: str = Field(min_length=1)
+    target_id: str = Field(min_length=1)
+
+    run_id: UUID
+    started_at: datetime
+
+    @field_validator("started_at")
+    @classmethod
+    def validate_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Timestamp must be timezone-aware")
+
+        return value.astimezone(UTC)
+
+
+class AttemptCompletion(BaseModel):
+    outcome: AttemptOutcome
+
+    retryable: bool = False
+    next_retry_at: datetime | None = None
+
+    http_status: int | None = Field(
+        default=None,
+        ge=100,
+        le=599,
+    )
+
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @field_validator("next_retry_at")
+    @classmethod
+    def validate_retry_timestamp(
+        cls,
+        value: datetime | None,
+    ) -> datetime | None:
+        if value is None:
+            return None
+
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Retry timestamp must be timezone-aware")
+
+        return value.astimezone(UTC)
+
+    @property
+    def successful(self) -> bool:
+        return self.outcome in {
+            AttemptOutcome.STORED,
+            AttemptOutcome.SKIPPED,
+        }
+
+    @model_validator(mode="after")
+    def validate_completion(self):
+        if self.outcome == AttemptOutcome.RUNNING:
+            raise ValueError("Running is not a completion outcome")
+
+        if self.successful:
+            if self.retryable or self.next_retry_at is not None:
+                raise ValueError("Successful attempts cannot be retried")
+
+            if self.error_code is not None or self.error_message is not None:
+                raise ValueError("Successful attempts cannot contain errors")
+
+        else:
+            if not self.error_code or not self.error_message:
+                raise ValueError("Failed attempts must contain error details")
+
+        if self.retryable and self.next_retry_at is None:
+            raise ValueError("Retryable attempts require a retry timestamp")
+
+        if not self.retryable and self.next_retry_at is not None:
+            raise ValueError("Non-retryable attempts cannot schedule a retry")
+
+        return self
+
+    @property
+    def file_status(self) -> PersistentFileStatus:
+        if self.successful:
+            return PersistentFileStatus.STORED
+
+        if self.retryable:
+            return PersistentFileStatus.RETRY_PENDING
+
+        return PersistentFileStatus.FAILED

@@ -61,3 +61,40 @@ restart:
 
 ingest:
 	$(PYTHON) -m services.ingestion.main
+
+ALEMBIC := .venv/bin/alembic
+
+.PHONY: db-upgrade db-current db-history db-sql
+
+db-upgrade:
+	POSTGRES_HOST=localhost $(ALEMBIC) upgrade head
+
+db-current:
+	POSTGRES_HOST=localhost $(ALEMBIC) current
+
+db-history:
+	$(ALEMBIC) history
+
+db-sql:
+	POSTGRES_HOST=localhost $(ALEMBIC) upgrade head --sql
+
+.PHONY: db-test-upgrade test-postgres coverage-postgres
+
+db-test-upgrade:
+	POSTGRES_HOST=localhost \
+	POSTGRES_DB=industriascope_test \
+	$(ALEMBIC) upgrade head
+
+test-postgres:
+	RUN_POSTGRES_INTEGRATION=1 $(PYTHON) -m pytest \
+		-o addopts="" \
+		tests/integration/test_ingestion_repository.py -v
+
+coverage-postgres:
+	RUN_POSTGRES_INTEGRATION=1 $(PYTHON) -m pytest \
+		-o addopts="" \
+		tests/unit \
+		tests/integration/test_ingestion_repository.py \
+		--cov=services \
+		--cov=shared \
+		--cov-report=term-missing

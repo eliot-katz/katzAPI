@@ -18,13 +18,13 @@ def test_get_connection():
         postgres_password="test-password",
     )
 
-    with patch(f"{MODULE}.psycopg.connect") as connect:
+    with patch(f"{MODULE}.create_postgres_connection") as connect:
         connection = get_connection(settings)
 
     connect.assert_called_once_with(
         host="test-host",
         port=5432,
-        dbname="test-db",
+        database="test-db",
         user="test-user",
         password="test-password",
         connect_timeout=3,

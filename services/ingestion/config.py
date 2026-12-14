@@ -49,6 +49,13 @@ class IngestionSettings(BaseSettings):
         extra="ignore",
     )
 
+    postgres_host: str = "localhost"
+    postgres_port: int = 5432
+    postgres_db: str = "industriascope"
+    postgres_user: str = "industriascope"
+    postgres_password: SecretStr = SecretStr("")
+    postgres_connect_timeout: int = 5
+
 
 @lru_cache
 def get_ingestion_settings() -> IngestionSettings:

@@ -38,3 +38,15 @@ class IntegrityError(DownloadError):
 
     def __init__(self, message: str):
         super().__init__(message, retryable=True)
+
+
+class RepositoryError(IngestionError):
+    """Ingestion metadata persistence error."""
+
+
+class InvalidRunError(RepositoryError):
+    """The ingestion run is missing or invalid."""
+
+
+class InvalidAttemptError(RepositoryError):
+    """The ingestion attempt is no longer valid."""

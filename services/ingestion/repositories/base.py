@@ -1,0 +1,82 @@
+"""Ingestion metadata repository interface."""
+
+from abc import ABC, abstractmethod
+from datetime import datetime
+from uuid import UUID
+
+from shared.contracts.ingestion import SourceFile
+from shared.contracts.persistence import (
+    AttemptClaim,
+    AttemptCompletion,
+)
+
+
+class IngestionRepository(ABC):
+    """Persistence interface for ingestion metadata."""
+
+    @abstractmethod
+    def create_run(
+        self,
+        *,
+        source: str,
+        target_id: str,
+    ) -> UUID:
+        """Register a new ingestion run."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def register_publication(
+        self,
+        *,
+        source: str,
+        publication_timestamp: datetime,
+    ) -> None:
+        """Register or rediscover a publication."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def register_file(
+        self,
+        source_file: SourceFile,
+        *,
+        target_id: str,
+        storage_backend: str,
+        storage_bucket: str,
+    ) -> None:
+        """Register a source archive without resetting its state."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def finish_run(
+        self,
+        run_id: UUID,
+        *,
+        status: str,
+        discovered_count: int,
+        stored_count: int,
+        skipped_count: int,
+        failed_count: int,
+        error_message: str | None = None,
+    ) -> None:
+        """Finalize an ingestion run."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def claim_file(
+        self,
+        *,
+        file_id: str,
+        target_id: str,
+        run_id: UUID,
+    ) -> AttemptClaim | None:
+        """Atomically reserve a file and create an attempt."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def finish_attempt(
+        self,
+        claim: AttemptClaim,
+        completion: AttemptCompletion,
+    ) -> None:
+        """Atomically finalize an attempt and update the file."""
+        raise NotImplementedError
