@@ -2,6 +2,7 @@ import hashlib
 import io
 import zipfile
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from services.ingestion.exceptions import (
     DownloadError,
     IntegrityError,
 )
+from services.ingestion.reliability.error_classifier import ErrorCode
 from shared.contracts.ingestion import SourceFile
 
 FILENAME = "20261210154500.export.CSV.zip"
@@ -246,5 +248,110 @@ def test_network_timeout(
                 tmp_path,
             )
 
-    assert exc.value.retryable
+    assert exc.value.retryable is True
+    assert exc.value.error_code == ErrorCode.SOURCE_TIMEOUT
+    assert exc.value.http_status is None
+    assert not list(tmp_path.iterdir())
+
+
+def test_network_connection_failure(tmp_path, source_file):
+    def handler(request):
+        raise httpx.ConnectError(
+            "Simulated connection failure",
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    with httpx.Client(transport=transport) as client:
+        collector = GdeltCollector(
+            client,
+            IngestionSettings(),
+        )
+
+        with pytest.raises(DownloadError) as exc:
+            collector.download(source_file, tmp_path)
+
+    assert exc.value.error_code == ErrorCode.SOURCE_NETWORK_ERROR
+    assert exc.value.retryable is True
+    assert exc.value.http_status is None
+    assert not list(tmp_path.iterdir())
+
+
+def test_archive_size_limit(tmp_path, source_file):
+    def handler(request):
+        pytest.fail("HTTP request should not be performed")
+
+    transport = httpx.MockTransport(handler)
+
+    settings = IngestionSettings(
+        max_archive_size=source_file.expected_size - 1,
+    )
+
+    with httpx.Client(transport=transport) as client:
+        collector = GdeltCollector(client, settings)
+
+        with pytest.raises(DownloadError) as exc:
+            collector.download(source_file, tmp_path)
+
+    assert exc.value.error_code == ErrorCode.ARCHIVE_SIZE_LIMIT
+    assert exc.value.retryable is False
+    assert not list(tmp_path.iterdir())
+
+
+def test_uncompressed_archive_size_limit(
+    tmp_path,
+    source_file,
+    archive_bytes,
+):
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=archive_bytes,
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    settings = IngestionSettings(
+        max_uncompressed_size=1,
+    )
+
+    with httpx.Client(transport=transport) as client:
+        collector = GdeltCollector(client, settings)
+
+        with pytest.raises(IntegrityError) as exc:
+            collector.download(source_file, tmp_path)
+
+    assert exc.value.error_code == ErrorCode.ARCHIVE_SIZE_LIMIT
+    assert exc.value.retryable is False
+    assert not list(tmp_path.iterdir())
+
+
+def test_local_directory_creation_failure(
+    tmp_path,
+    source_file,
+    monkeypatch,
+):
+    def handler(request):
+        pytest.fail("HTTP request should not be performed")
+
+    def fail_mkdir(*args, **kwargs):
+        raise PermissionError("Simulated permission denied")
+
+    transport = httpx.MockTransport(handler)
+
+    with httpx.Client(transport=transport) as client:
+        collector = GdeltCollector(
+            client,
+            IngestionSettings(),
+        )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "mkdir", fail_mkdir)
+
+            with pytest.raises(DownloadError) as exc:
+                collector.download(source_file, tmp_path)
+
+    assert exc.value.error_code == ErrorCode.LOCAL_IO_ERROR
+    assert exc.value.retryable is False
     assert not list(tmp_path.iterdir())

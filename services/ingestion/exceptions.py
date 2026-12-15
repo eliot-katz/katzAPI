@@ -19,14 +19,31 @@ class DownloadError(IngestionError):
         *,
         retryable: bool = False,
         http_status: int | None = None,
+        error_code: str | None = None,
     ):
         super().__init__(message)
+
         self.retryable = retryable
         self.http_status = http_status
+        self.error_code = error_code
 
 
 class StorageError(IngestionError):
     """Object storage operation failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        provider_code: str | None = None,
+        error_code: str | None = None,
+    ):
+        super().__init__(message)
+
+        self.http_status = http_status
+        self.provider_code = provider_code
+        self.error_code = error_code
 
 
 class StorageConflictError(StorageError):
@@ -36,8 +53,18 @@ class StorageConflictError(StorageError):
 class IntegrityError(DownloadError):
     """Downloaded file failed integrity validation."""
 
-    def __init__(self, message: str):
-        super().__init__(message, retryable=True)
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        error_code: str = "INTEGRITY_ERROR",
+    ):
+        super().__init__(
+            message,
+            retryable=retryable,
+            error_code=error_code,
+        )
 
 
 class RepositoryError(IngestionError):

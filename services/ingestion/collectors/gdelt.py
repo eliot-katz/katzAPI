@@ -19,6 +19,7 @@ from services.ingestion.exceptions import (
     IntegrityError,
     ManifestParseError,
 )
+from services.ingestion.reliability.error_classifier import ErrorCode
 from shared.contracts.ingestion import (
     DatasetType,
     DataSource,
@@ -181,7 +182,11 @@ class GdeltCollector(BaseCollector):
                 uncompressed_size = members[0].file_size
 
                 if uncompressed_size > self.settings.max_uncompressed_size:
-                    raise IntegrityError("Uncompressed archive exceeds size limit")
+                    raise IntegrityError(
+                        "Uncompressed archive exceeds size limit",
+                        retryable=False,
+                        error_code=ErrorCode.ARCHIVE_SIZE_LIMIT,
+                    )
 
                 corrupted_member = archive.testzip()
 
@@ -197,14 +202,12 @@ class GdeltCollector(BaseCollector):
         destination: Path,
     ) -> Path:
         if source_file.expected_size > self.settings.max_archive_size:
-            raise DownloadError("Archive exceeds configured size limit")
+            raise DownloadError(
+                "Archive exceeds configured size limit",
+                error_code=ErrorCode.ARCHIVE_SIZE_LIMIT,
+            )
 
         url = self.normalize_url(str(source_file.url))
-
-        destination.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
 
         final_path = destination / source_file.filename
         temporary_path = None
@@ -213,6 +216,11 @@ class GdeltCollector(BaseCollector):
         downloaded_bytes = 0
 
         try:
+            destination.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
             with tempfile.NamedTemporaryFile(
                 dir=destination,
                 suffix=".part",
@@ -269,14 +277,25 @@ class GdeltCollector(BaseCollector):
                 http_status=status,
             ) from exc
 
+        except httpx.TimeoutException as exc:
+            raise DownloadError(
+                f"Network timeout: {source_file.filename}",
+                retryable=True,
+                error_code=ErrorCode.SOURCE_TIMEOUT,
+            ) from exc
+
         except httpx.RequestError as exc:
             raise DownloadError(
                 f"Network failure: {source_file.filename}",
                 retryable=True,
+                error_code=ErrorCode.SOURCE_NETWORK_ERROR,
             ) from exc
 
         except OSError as exc:
-            raise DownloadError(f"Local storage failure: {source_file.filename}") from exc
+            raise DownloadError(
+                f"Local storage failure: {source_file.filename}",
+                error_code=ErrorCode.LOCAL_IO_ERROR,
+            ) from exc
 
         finally:
             if temporary_path is not None:
