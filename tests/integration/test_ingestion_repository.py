@@ -6,6 +6,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
+from psycopg.errors import CheckViolation
 
 from services.ingestion.config import IngestionSettings
 from services.ingestion.exceptions import (
@@ -4374,3 +4375,226 @@ def test_failure_count_excludes_abandoned_attempts(
             outcome=AttemptOutcome.STORED,
         ),
     )
+
+
+def get_retry_decision_state(repository, claim):
+    with repository._connect() as connection:
+        return connection.execute(
+            """
+            SELECT
+                outcome,
+                error_code,
+                error_category,
+                failure_number,
+                retry_reason,
+                retryable,
+                retry_delay_seconds,
+                next_retry_at
+            FROM ingestion.attempts
+            WHERE attempt_id = %s
+            """,
+            (claim.attempt_id,),
+        ).fetchone()
+
+
+def test_persist_scheduled_retry(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    next_retry_at = datetime.now(UTC) + timedelta(seconds=60)
+
+    completion = AttemptCompletion(
+        outcome=AttemptOutcome.DOWNLOAD_FAILED,
+        retryable=True,
+        next_retry_at=next_retry_at,
+        http_status=404,
+        error_code="SOURCE_NOT_FOUND",
+        error_message="Source archive is unavailable",
+        error_category="source_availability",
+        failure_number=claim.failure_number,
+        retry_reason="retry_scheduled",
+        retry_delay_seconds=60.0,
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    state = get_retry_decision_state(repository, claim)
+
+    assert state == (
+        "download_failed",
+        "SOURCE_NOT_FOUND",
+        "source_availability",
+        1,
+        "retry_scheduled",
+        True,
+        60.0,
+        next_retry_at,
+    )
+
+    with repository._connect() as connection:
+        file_state = connection.execute(
+            """
+            SELECT status, next_retry_at
+            FROM ingestion.files
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (claim.file_id, claim.target_id),
+        ).fetchone()
+
+    assert file_state == (
+        "retry_pending",
+        next_retry_at,
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "non_retryable_error",
+        "retry_budget_exhausted",
+    ],
+)
+def test_persist_rejected_retry(
+    repository,
+    registered_file,
+    reason,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = AttemptCompletion(
+        outcome=AttemptOutcome.STORAGE_FAILED,
+        retryable=False,
+        error_code="STORAGE_UNAVAILABLE",
+        error_message="Object storage service unavailable",
+        error_category="storage_availability",
+        failure_number=claim.failure_number,
+        retry_reason=reason,
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    state = get_retry_decision_state(repository, claim)
+
+    assert state == (
+        "storage_failed",
+        "STORAGE_UNAVAILABLE",
+        "storage_availability",
+        1,
+        reason,
+        False,
+        None,
+        None,
+    )
+
+    assert (
+        repository.get_file_status(
+            file_id=claim.file_id,
+            target_id=claim.target_id,
+        )
+        == PersistentFileStatus.FAILED
+    )
+
+
+def test_reject_inconsistent_failure_number(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = AttemptCompletion(
+        outcome=AttemptOutcome.DOWNLOAD_FAILED,
+        retryable=True,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=60),
+        error_code="SOURCE_NOT_FOUND",
+        error_message="Source archive is unavailable",
+        error_category="source_availability",
+        failure_number=claim.failure_number + 1,
+        retry_reason="retry_scheduled",
+        retry_delay_seconds=60.0,
+    )
+
+    with pytest.raises(InvalidAttemptError):
+        repository.finish_attempt(claim, completion)
+
+    state = get_retry_decision_state(repository, claim)
+
+    assert state[0] == "running"
+    assert state[2] is None
+    assert state[3] is None
+    assert state[4] is None
+
+    assert (
+        repository.get_file_status(
+            file_id=claim.file_id,
+            target_id=claim.target_id,
+        )
+        == PersistentFileStatus.IN_PROGRESS
+    )
+
+
+def test_success_has_no_retry_decision(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    state = get_retry_decision_state(repository, claim)
+
+    assert state == (
+        "stored",
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        None,
+    )
+
+
+def test_database_rejects_partial_retry_metadata(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    with pytest.raises(CheckViolation):
+        with repository._connect() as connection:
+            connection.execute(
+                """
+                UPDATE ingestion.attempts
+                SET failure_number = 1
+                WHERE attempt_id = %s
+                """,
+                (claim.attempt_id,),
+            )
+
+    state = get_retry_decision_state(repository, claim)
+
+    assert state[0] == "running"
+    assert state[3] is None

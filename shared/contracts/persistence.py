@@ -86,6 +86,24 @@ class AttemptCompletion(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
 
+    error_category: str | None = Field(
+        default=None,
+        min_length=1,
+    )
+
+    failure_number: int | None = Field(
+        default=None,
+        gt=0,
+    )
+
+    retry_reason: str | None = None
+
+    retry_delay_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+    )
+
     @field_validator("next_retry_at")
     @classmethod
     def validate_retry_timestamp(
@@ -99,6 +117,58 @@ class AttemptCompletion(BaseModel):
             raise ValueError("Retry timestamp must be timezone-aware")
 
         return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_retry_decision(self):
+        decision_fields = (
+            self.error_category,
+            self.failure_number,
+            self.retry_reason,
+            self.retry_delay_seconds,
+        )
+
+        # Preserve compatibility with legacy completions.
+        if all(value is None for value in decision_fields):
+            return self
+
+        if self.successful:
+            raise ValueError("Successful attempts cannot contain retry decisions")
+
+        if self.error_category is None or self.failure_number is None or self.retry_reason is None:
+            raise ValueError("Retry decision metadata must be complete")
+
+        if not self.error_category.strip():
+            raise ValueError("Error category cannot be blank")
+
+        if (
+            not self.error_code
+            or not self.error_code.strip()
+            or not self.error_message
+            or not self.error_message.strip()
+        ):
+            raise ValueError("Retry decisions require valid error details")
+
+        if self.retry_reason == "retry_scheduled":
+            if not self.retryable:
+                raise ValueError("Scheduled retry must be retryable")
+
+            if self.retry_delay_seconds is None:
+                raise ValueError("Scheduled retry requires a delay")
+
+        elif self.retry_reason in {
+            "non_retryable_error",
+            "retry_budget_exhausted",
+        }:
+            if self.retryable:
+                raise ValueError("Rejected retry cannot be retryable")
+
+            if self.retry_delay_seconds is not None:
+                raise ValueError("Rejected retry cannot contain a delay")
+
+        else:
+            raise ValueError("Unknown retry decision reason")
+
+        return self
 
     @property
     def successful(self) -> bool:

@@ -494,6 +494,33 @@ class PostgresIngestionRepository(IngestionRepository):
             if lease_valid is None or lease_valid[0] is not True:
                 raise InvalidAttemptError(f"Expired lease: {claim.attempt_id}")
 
+            if completion.failure_number is not None:
+                failure_row = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM ingestion.attempts
+                    WHERE file_id = %s
+                        AND target_id = %s
+                        AND attempt_number < %s
+                        AND outcome IN (
+                            'download_failed',
+                            'storage_failed'
+                        )
+                    """,
+                    (
+                        claim.file_id,
+                        claim.target_id,
+                        claim.attempt_number,
+                    ),
+                ).fetchone()
+
+                expected_failure_number = failure_row[0] + 1
+
+                if completion.failure_number != expected_failure_number:
+                    raise InvalidAttemptError(
+                        f"Invalid failure number for attempt: {claim.attempt_id}"
+                    )
+
             cursor = connection.execute(
                 """
                 UPDATE ingestion.attempts
@@ -503,7 +530,12 @@ class PostgresIngestionRepository(IngestionRepository):
                     http_status = %s,
                     error_code = %s,
                     error_message = %s,
-                    retryable = %s
+                    retryable = %s,
+                    error_category = %s,
+                    failure_number = %s,
+                    retry_reason = %s,
+                    retry_delay_seconds = %s,
+                    next_retry_at = %s
                 WHERE attempt_id = %s
                     AND file_id = %s
                     AND target_id = %s
@@ -517,6 +549,11 @@ class PostgresIngestionRepository(IngestionRepository):
                     completion.error_code,
                     completion.error_message,
                     completion.retryable,
+                    completion.error_category,
+                    completion.failure_number,
+                    completion.retry_reason,
+                    completion.retry_delay_seconds,
+                    (completion.next_retry_at if completion.retry_reason is not None else None),
                     claim.attempt_id,
                     claim.file_id,
                     claim.target_id,
