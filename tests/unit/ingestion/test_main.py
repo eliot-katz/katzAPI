@@ -23,7 +23,7 @@ def settings(tmp_path):
         environment="test",
         storage_backend="local",
         s3_endpoint_url="http://localhost:9000",
-        s3_region="eu-west-3",
+        s3_region="eu-north-1",
         s3_access_key="test-access-key",
         s3_secret_key="test-secret-key",
         s3_bucket_bronze="test-bronze",
@@ -162,7 +162,7 @@ def test_local_s3_client_configuration(settings):
         result = build_s3_client(settings)
 
     factory.assert_called_once_with(
-        region="eu-west-3",
+        region="eu-north-1",
         endpoint_url="http://localhost:9000",
         access_key="test-access-key",
         secret_key="test-secret-key",
@@ -186,7 +186,7 @@ def test_aws_s3_client_configuration(
         result = build_s3_client(settings)
 
     factory.assert_called_once_with(
-        region="eu-west-3",
+        region="eu-north-1",
         profile_name=profile_name,
     )
 

@@ -4,7 +4,7 @@ Terraform manages three S3 buckets and their public access, ownership and encryp
 
 Install Terraform using https://developer.hashicorp.com/terraform/install. The development configuration lives in `infrastructure/terraform/environments/dev/`: `versions.tf`, `providers.tf`, `variables.tf`, `s3.tf`, `outputs.tf`, `terraform.tfvars.example` and `.terraform.lock.hcl`.
 
-Reference constraints: Terraform >= 1.5, < 2.0; AWS provider ~> 6.0. Provider region is `var.aws_region` (default eu-west-3); default tags Project=IndustriaScope, Environment=dev, ManagedBy=Terraform. Variables include `bucket_suffix` and `data_layers` (set of bronze, silver, gold). Output `data_lake_buckets` maps layers to names.
+Reference constraints: Terraform >= 1.5, < 2.0; AWS provider ~> 6.0. Provider region is `var.aws_region` (default eu-north-1); default tags Project=IndustriaScope, Environment=dev, ManagedBy=Terraform. Variables include `bucket_suffix` and `data_layers` (set of bronze, silver, gold). Output `data_lake_buckets` maps layers to names.
 
 Reference resource configuration:
 

@@ -18,7 +18,7 @@ def test_get_s3_client_local():
         s3_endpoint_url="http://minio:9000",
         s3_access_key="test-access-key",
         s3_secret_key="test-secret-key",
-        s3_region="eu-west-3",
+        s3_region="eu-north-1",
     )
 
     with patch(f"{MODULE}.boto3.client") as client:
@@ -28,7 +28,7 @@ def test_get_s3_client_local():
 
     assert args == ("s3",)
     assert kwargs["endpoint_url"] == "http://minio:9000"
-    assert kwargs["region_name"] == "eu-west-3"
+    assert kwargs["region_name"] == "eu-north-1"
     assert kwargs["aws_access_key_id"] == "test-access-key"
     assert kwargs["aws_secret_access_key"] == "test-secret-key"
     assert result is client.return_value

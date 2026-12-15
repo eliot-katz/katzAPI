@@ -59,6 +59,11 @@ AWS services will be introduced progressively:
 
 AWS Paris (eu-west-3) is the preferred initial region, subject to service availability and pricing.
 
+**Implementation update (2026-12-15):** The effective AWS
+workload region is Europe (Stockholm), `eu-north-1`, due to
+organization-level region restrictions. See ADR 003 for
+the final regional configuration.
+
 ### Cost Management
 
 The target cloud operating budget is $15 per month before applicable taxes.
