@@ -135,3 +135,67 @@ def test_invalid_backlog_batch_size(limit):
         IngestionSettings(
             backlog_batch_size=limit,
         )
+
+
+def test_valid_retry_configuration():
+    settings = IngestionSettings(
+        retry_max_failures=10,
+        retry_initial_delay_seconds=60,
+        retry_max_delay_seconds=3600,
+        retry_backoff_factor=2.0,
+        retry_jitter_ratio=0.2,
+    )
+
+    assert settings.retry_max_failures == 10
+    assert settings.retry_initial_delay_seconds == 60
+    assert settings.retry_max_delay_seconds == 3600
+    assert settings.retry_backoff_factor == 2.0
+    assert settings.retry_jitter_ratio == 0.2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("retry_max_failures", 0),
+        ("retry_max_failures", -1),
+        ("retry_max_failures", 101),
+        ("retry_initial_delay_seconds", 0),
+        ("retry_initial_delay_seconds", -1),
+        ("retry_initial_delay_seconds", 86401),
+        ("retry_max_delay_seconds", 0),
+        ("retry_max_delay_seconds", -1),
+        ("retry_max_delay_seconds", 604801),
+        ("retry_backoff_factor", 0),
+        ("retry_backoff_factor", 1),
+        ("retry_backoff_factor", 11),
+        ("retry_backoff_factor", float("inf")),
+        ("retry_backoff_factor", float("nan")),
+        ("retry_jitter_ratio", -0.1),
+        ("retry_jitter_ratio", 0.51),
+        ("retry_jitter_ratio", float("inf")),
+        ("retry_jitter_ratio", float("nan")),
+    ],
+)
+def test_invalid_retry_configuration(field, value):
+    with pytest.raises(ValidationError):
+        IngestionSettings(**{field: value})
+
+
+def test_initial_retry_delay_exceeds_maximum():
+    with pytest.raises(
+        ValidationError,
+        match="Initial retry delay cannot exceed maximum retry delay",
+    ):
+        IngestionSettings(
+            retry_initial_delay_seconds=120,
+            retry_max_delay_seconds=60,
+        )
+
+
+def test_equal_retry_delay_bounds():
+    settings = IngestionSettings(
+        retry_initial_delay_seconds=60,
+        retry_max_delay_seconds=60,
+    )
+
+    assert settings.retry_initial_delay_seconds == settings.retry_max_delay_seconds

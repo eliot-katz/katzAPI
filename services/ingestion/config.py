@@ -106,6 +106,39 @@ class IngestionSettings(BaseSettings):
         le=1000,
     )
 
+    # Retry policy
+    retry_max_failures: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+    )
+
+    retry_initial_delay_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+    )
+
+    retry_max_delay_seconds: int = Field(
+        default=3600,
+        ge=1,
+        le=604800,
+    )
+
+    retry_backoff_factor: float = Field(
+        default=2.0,
+        gt=1.0,
+        le=10.0,
+        allow_inf_nan=False,
+    )
+
+    retry_jitter_ratio: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=0.5,
+        allow_inf_nan=False,
+    )
+
     environment: str = "dev"
 
     @model_validator(mode="after")
@@ -115,6 +148,15 @@ class IngestionSettings(BaseSettings):
 
         if self.run_lease_heartbeat_seconds >= self.run_lease_duration_seconds:
             raise ValueError("Run heartbeat must be shorter than run lease duration")
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_retry_configuration(self):
+        """Ensure retry delay bounds are consistent."""
+
+        if self.retry_initial_delay_seconds > self.retry_max_delay_seconds:
+            raise ValueError("Initial retry delay cannot exceed maximum retry delay")
 
         return self
 
