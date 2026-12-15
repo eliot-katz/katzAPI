@@ -99,7 +99,7 @@ coverage-postgres:
 		--cov=shared \
 		--cov-report=term-missing
 
-.PHONY: test-recovery coverage-integration
+.PHONY: test-recovery test-retry coverage-integration
 
 test-recovery:
 	RUN_RECOVERY_INTEGRATION=1 $(PYTHON) -m pytest \
@@ -107,14 +107,22 @@ test-recovery:
 		tests/integration/test_ingestion_recovery.py \
 		-v
 
+test-retry:
+	RUN_RETRY_INTEGRATION=1 $(PYTHON) -m pytest \
+		-o addopts="" \
+		tests/integration/test_ingestion_retry.py \
+		-v
+
 coverage-integration:
 	RUN_POSTGRES_INTEGRATION=1 \
 	RUN_RECOVERY_INTEGRATION=1 \
+	RUN_RETRY_INTEGRATION=1 \
 	$(PYTHON) -m pytest \
 		-o addopts="" \
 		tests/unit \
 		tests/integration/test_ingestion_repository.py \
 		tests/integration/test_ingestion_recovery.py \
+		tests/integration/test_ingestion_retry.py \
 		--cov=services \
 		--cov=shared \
 		--cov-report=term-missing
