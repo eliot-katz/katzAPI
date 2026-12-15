@@ -263,6 +263,37 @@ class PostgresIngestionRepository(IngestionRepository):
             if cursor.rowcount != 1:
                 raise InvalidRunError(f"Unable to finalize active run: {run_id}")
 
+    @staticmethod
+    def _count_previous_failures(
+        connection: Connection,
+        *,
+        file_id: str,
+        target_id: str,
+    ) -> int:
+        """Count finalized technical failures for a file and target.
+
+        The caller must hold the corresponding file row lock.
+        Abandoned attempts do not consume the retry budget.
+        """
+        row = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM ingestion.attempts
+            WHERE file_id = %s
+                AND target_id = %s
+                AND outcome IN (
+                    'download_failed',
+                    'storage_failed'
+                )
+            """,
+            (file_id, target_id),
+        ).fetchone()
+
+        if row is None:
+            raise InvalidAttemptError(f"Unable to count previous failures: {file_id}")
+
+        return row[0]
+
     def claim_file(
         self,
         *,
@@ -354,6 +385,12 @@ class PostgresIngestionRepository(IngestionRepository):
 
             attempt_number, lease_expires_at = file_row
 
+            previous_failure_count = self._count_previous_failures(
+                connection,
+                file_id=file_id,
+                target_id=target_id,
+            )
+
             attempt_row = connection.execute(
                 """
                 INSERT INTO ingestion.attempts (
@@ -386,6 +423,7 @@ class PostgresIngestionRepository(IngestionRepository):
             return AttemptClaim(
                 attempt_id=attempt_id,
                 attempt_number=attempt_number,
+                previous_failure_count=previous_failure_count,
                 file_id=file_id,
                 target_id=target_id,
                 run_id=run_id,

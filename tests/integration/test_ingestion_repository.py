@@ -4213,3 +4213,164 @@ def test_backlog_prioritizes_oldest_publication(
                     older_timestamp,
                 ),
             )
+
+
+def test_first_claim_has_no_previous_failures(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    assert claim.attempt_number == 1
+    assert claim.previous_failure_count == 0
+    assert claim.failure_number == 1
+
+
+@pytest.mark.parametrize(
+    "failure_outcome",
+    [
+        AttemptOutcome.DOWNLOAD_FAILED,
+        AttemptOutcome.STORAGE_FAILED,
+    ],
+)
+def test_technical_failure_consumes_retry_budget(
+    repository,
+    registered_file,
+    failure_outcome,
+):
+    source_file, target_id, run_id = registered_file
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        first_claim,
+        AttemptCompletion(
+            outcome=failure_outcome,
+            retryable=True,
+            next_retry_at=datetime.now(UTC) - timedelta(seconds=1),
+            error_code="TEST_TECHNICAL_FAILURE",
+            error_message="Simulated technical failure",
+        ),
+    )
+
+    second_claim = repository.claim_file(
+        file_id=source_file.file_id,
+        target_id=target_id,
+        run_id=run_id,
+    )
+
+    assert second_claim is not None
+    assert second_claim.attempt_number == 2
+    assert second_claim.previous_failure_count == 1
+    assert second_claim.failure_number == 2
+
+
+def test_abandoned_attempt_does_not_consume_retry_budget(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    first_claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_lease(repository, first_claim)
+
+    recovered = repository.recover_expired_attempts(
+        target_id=target_id,
+    )
+
+    assert recovered == 1
+
+    make_retry_eligible(repository, first_claim)
+
+    second_claim = repository.claim_file(
+        file_id=source_file.file_id,
+        target_id=target_id,
+        run_id=run_id,
+    )
+
+    assert second_claim is not None
+    assert second_claim.attempt_number == 2
+    assert second_claim.previous_failure_count == 0
+    assert second_claim.failure_number == 1
+
+
+def test_failure_count_excludes_abandoned_attempts(
+    repository,
+    registered_file,
+):
+    source_file, target_id, run_id = registered_file
+
+    outcomes = [
+        AttemptOutcome.DOWNLOAD_FAILED,
+        AttemptOutcome.ABANDONED,
+        AttemptOutcome.STORAGE_FAILED,
+        AttemptOutcome.ABANDONED,
+        AttemptOutcome.DOWNLOAD_FAILED,
+    ]
+
+    expected_failure_count = 0
+
+    for attempt_number, outcome in enumerate(outcomes, start=1):
+        claim = repository.claim_file(
+            file_id=source_file.file_id,
+            target_id=target_id,
+            run_id=run_id,
+        )
+
+        assert claim is not None
+        assert claim.attempt_number == attempt_number
+        assert claim.previous_failure_count == expected_failure_count
+
+        if outcome == AttemptOutcome.ABANDONED:
+            expire_lease(repository, claim)
+
+            assert (
+                repository.recover_expired_attempts(
+                    target_id=target_id,
+                )
+                == 1
+            )
+
+            make_retry_eligible(repository, claim)
+
+        else:
+            repository.finish_attempt(
+                claim,
+                AttemptCompletion(
+                    outcome=outcome,
+                    retryable=True,
+                    next_retry_at=(datetime.now(UTC) - timedelta(seconds=1)),
+                    error_code="TEST_FAILURE",
+                    error_message="Simulated technical failure",
+                ),
+            )
+
+            expected_failure_count += 1
+
+    final_claim = repository.claim_file(
+        file_id=source_file.file_id,
+        target_id=target_id,
+        run_id=run_id,
+    )
+
+    assert final_claim is not None
+    assert final_claim.attempt_number == 6
+    assert final_claim.previous_failure_count == 3
+    assert final_claim.failure_number == 4
+
+    repository.finish_attempt(
+        final_claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )

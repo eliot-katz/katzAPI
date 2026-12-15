@@ -38,6 +38,7 @@ class RunStatus(StrEnum):
 class AttemptClaim(BaseModel):
     attempt_id: int = Field(gt=0)
     attempt_number: int = Field(gt=0)
+    previous_failure_count: int = Field(default=0, ge=0)
 
     file_id: str = Field(min_length=1)
     target_id: str = Field(min_length=1)
@@ -45,6 +46,11 @@ class AttemptClaim(BaseModel):
     run_id: UUID
     started_at: datetime
     lease_expires_at: datetime
+
+    @property
+    def failure_number(self) -> int:
+        """Return the failure number if this attempt fails."""
+        return self.previous_failure_count + 1
 
     @field_validator("started_at", "lease_expires_at")
     @classmethod
@@ -58,6 +64,9 @@ class AttemptClaim(BaseModel):
     def validate_lease(self):
         if self.lease_expires_at <= self.started_at:
             raise ValueError("Lease expiration must be later than attempt start")
+
+        if self.previous_failure_count >= self.attempt_number:
+            raise ValueError("Previous failure count must be lower than attempt number")
 
         return self
 
