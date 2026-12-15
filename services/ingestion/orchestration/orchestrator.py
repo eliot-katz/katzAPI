@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from services.ingestion.collectors.base import BaseCollector
@@ -9,7 +9,6 @@ from services.ingestion.exceptions import (
     DownloadError,
     InvalidAttemptError,
     RepositoryError,
-    StorageConflictError,
     StorageError,
 )
 from services.ingestion.orchestration.context import RunContext
@@ -22,6 +21,12 @@ from services.ingestion.orchestration.outcomes import (
 from services.ingestion.orchestration.target import IngestionTarget
 from services.ingestion.orchestration.work_queue import (
     build_work_queue,
+)
+from services.ingestion.reliability.error_classifier import (
+    ErrorClassifier,
+)
+from services.ingestion.reliability.retry_policy import (
+    RetryPolicy,
 )
 from services.ingestion.repositories.base import IngestionRepository
 from services.ingestion.storage.base import StorageBackend
@@ -48,6 +53,8 @@ class IngestionOrchestrator:
         settings: IngestionSettings,
         target: IngestionTarget,
         source: DataSource = DataSource.GDELT,
+        error_classifier: ErrorClassifier | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.collector = collector
         self.storage = storage
@@ -55,6 +62,12 @@ class IngestionOrchestrator:
         self.settings = settings
         self.target = target
         self.source = source
+
+        self.error_classifier = (
+            error_classifier if error_classifier is not None else ErrorClassifier()
+        )
+
+        self.retry_policy = retry_policy if retry_policy is not None else RetryPolicy(settings)
 
     @staticmethod
     def _check_heartbeats(
@@ -279,52 +292,38 @@ class IngestionOrchestrator:
         if not self.repository.renew_lease(claim):
             raise InvalidAttemptError(f"Attempt ownership lost: {claim.attempt_id}")
 
-    def _download_failure(
+    def _build_failure_completion(
         self,
-        error: DownloadError,
+        error: DownloadError | StorageError,
+        claim: AttemptClaim,
     ) -> AttemptCompletion:
-        """Convert a download error into an attempt completion."""
+        """Classify a failure and evaluate its retry decision."""
 
-        next_retry_at = None
+        classified_error = self.error_classifier.classify(error)
 
-        if error.retryable:
-            next_retry_at = datetime.now(UTC) + timedelta(
-                seconds=self.settings.lease_recovery_delay_seconds
-            )
-
-        return AttemptCompletion(
-            outcome=AttemptOutcome.DOWNLOAD_FAILED,
-            retryable=error.retryable,
-            next_retry_at=next_retry_at,
-            http_status=error.http_status,
-            error_code=type(error).__name__,
-            error_message=str(error) or "Download failed",
+        decision = self.retry_policy.evaluate(
+            classified_error,
+            failure_count=claim.failure_number,
+            now=datetime.now(UTC),
         )
 
-    def _storage_failure(
-        self,
-        error: StorageError,
-    ) -> AttemptCompletion:
-        """Convert a storage error into an attempt completion."""
-
-        retryable = not isinstance(
-            error,
-            StorageConflictError,
+        outcome = (
+            AttemptOutcome.DOWNLOAD_FAILED
+            if isinstance(error, DownloadError)
+            else AttemptOutcome.STORAGE_FAILED
         )
 
-        next_retry_at = None
-
-        if retryable:
-            next_retry_at = datetime.now(UTC) + timedelta(
-                seconds=self.settings.lease_recovery_delay_seconds
-            )
-
         return AttemptCompletion(
-            outcome=AttemptOutcome.STORAGE_FAILED,
-            retryable=retryable,
-            next_retry_at=next_retry_at,
-            error_code=type(error).__name__,
-            error_message=str(error) or "Storage operation failed",
+            outcome=outcome,
+            retryable=decision.should_retry,
+            next_retry_at=decision.next_retry_at,
+            http_status=classified_error.http_status,
+            error_code=classified_error.code.value,
+            error_message=classified_error.message,
+            error_category=classified_error.category.value,
+            failure_number=decision.failure_count,
+            retry_reason=decision.reason.value,
+            retry_delay_seconds=decision.delay_seconds,
         )
 
     def _execute_attempt(
@@ -401,21 +400,19 @@ class IngestionOrchestrator:
                 archive_path,
             )
 
-        except DownloadError as error:
+        except (DownloadError, StorageError) as error:
             self._check_heartbeats(
                 run_heartbeat,
                 attempt_heartbeat,
             )
 
-            return self._download_failure(error), archive_path
-
-        except StorageError as error:
-            self._check_heartbeats(
-                run_heartbeat,
-                attempt_heartbeat,
+            return (
+                self._build_failure_completion(
+                    error,
+                    claim,
+                ),
+                archive_path,
             )
-
-            return self._storage_failure(error), archive_path
 
     def _cleanup_archive(
         self,
@@ -492,6 +489,12 @@ class IngestionOrchestrator:
             claim,
             completion,
         )
+
+        if not completion.successful:
+            self._log_failure_completion(
+                claim,
+                completion,
+            )
 
         match completion.outcome:
             case AttemptOutcome.STORED:
@@ -629,3 +632,35 @@ class IngestionOrchestrator:
         )
 
         return work_queue
+
+    @staticmethod
+    def _log_failure_completion(
+        claim: AttemptClaim,
+        completion: AttemptCompletion,
+    ) -> None:
+        """Log a successfully persisted failure decision."""
+
+        logger.warning(
+            "Attempt failure persisted: "
+            "run_id=%s target=%s file_id=%s "
+            "attempt_id=%d attempt_number=%d "
+            "failure_number=%s category=%s "
+            "error_code=%s http_status=%s "
+            "retryable=%s retry_reason=%s "
+            "retry_delay_seconds=%s next_retry_at=%s "
+            "file_status=%s",
+            claim.run_id,
+            claim.target_id,
+            claim.file_id,
+            claim.attempt_id,
+            claim.attempt_number,
+            completion.failure_number,
+            completion.error_category,
+            completion.error_code,
+            completion.http_status,
+            completion.retryable,
+            completion.retry_reason,
+            completion.retry_delay_seconds,
+            completion.next_retry_at,
+            completion.file_status.value,
+        )

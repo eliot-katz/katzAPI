@@ -28,6 +28,14 @@ from services.ingestion.orchestration.outcomes import (
     FileProcessingOutcome,
 )
 from services.ingestion.orchestration.target import IngestionTarget
+from services.ingestion.reliability.error_classifier import (
+    ErrorCategory,
+    ErrorCode,
+)
+from services.ingestion.reliability.retry_policy import (
+    RetryPolicy,
+    RetryReason,
+)
 from shared.contracts.ingestion import (
     DatasetType,
     DataSource,
@@ -54,7 +62,13 @@ def orchestrator():
         collector=Mock(),
         storage=Mock(),
         repository=repository,
-        settings=IngestionSettings(),
+        settings=IngestionSettings(
+            retry_max_failures=10,
+            retry_initial_delay_seconds=60,
+            retry_max_delay_seconds=3600,
+            retry_backoff_factor=2.0,
+            retry_jitter_ratio=0.0,
+        ),
         target=IngestionTarget("local", "dev", "bronze"),
     )
 
@@ -575,11 +589,44 @@ def test_unclaimed_file_status_lookup_failure(
 
 
 @pytest.mark.parametrize(
-    ("http_status", "retryable"),
+    ("http_status", "retryable", "category", "error_code"),
     [
-        (404, True),
-        (503, True),
-        (403, False),
+        (
+            404,
+            True,
+            ErrorCategory.SOURCE_AVAILABILITY,
+            ErrorCode.SOURCE_NOT_FOUND,
+        ),
+        (
+            503,
+            True,
+            ErrorCategory.SOURCE_AVAILABILITY,
+            ErrorCode.SOURCE_UNAVAILABLE,
+        ),
+        (
+            403,
+            False,
+            ErrorCategory.AUTHORIZATION,
+            ErrorCode.SOURCE_ACCESS_DENIED,
+        ),
+        (
+            429,
+            True,
+            ErrorCategory.RATE_LIMIT,
+            ErrorCode.SOURCE_RATE_LIMITED,
+        ),
+        (
+            408,
+            True,
+            ErrorCategory.TIMEOUT,
+            ErrorCode.SOURCE_TIMEOUT,
+        ),
+        (
+            400,
+            False,
+            ErrorCategory.INVALID_REQUEST,
+            ErrorCode.SOURCE_INVALID_REQUEST,
+        ),
     ],
 )
 def test_process_download_failure(
@@ -588,38 +635,116 @@ def test_process_download_failure(
     processing_context,
     http_status,
     retryable,
+    category,
+    error_code,
 ):
-    context, _, _ = processing_context
+    context, claim, _ = processing_context
 
     orchestrator.collector.download.side_effect = DownloadError(
-        "Download failed",
+        "Raw external error message",
         retryable=retryable,
         http_status=http_status,
     )
+
+    before = datetime.now(UTC)
 
     result = orchestrator.process_file(
         context,
         source_file,
     )
 
+    after = datetime.now(UTC)
+
     assert result == FileProcessingOutcome.FAILED
     assert context.failed_count == 1
 
-    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+    saved_claim, completion = orchestrator.repository.finish_attempt.call_args.args
 
+    assert saved_claim == claim
     assert completion.outcome == AttemptOutcome.DOWNLOAD_FAILED
     assert completion.http_status == http_status
     assert completion.retryable == retryable
-    assert (completion.next_retry_at is not None) == retryable
+    assert completion.error_category == category.value
+    assert completion.error_code == error_code.value
+    assert completion.failure_number == 1
+
+    assert completion.error_message != "Raw external error message"
+
+    if retryable:
+        assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+        assert completion.retry_delay_seconds == 60.0
+
+        assert (
+            before + timedelta(seconds=60)
+            <= completion.next_retry_at
+            <= after + timedelta(seconds=60)
+        )
+
+        assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+    else:
+        assert completion.retry_reason == RetryReason.NON_RETRYABLE_ERROR
+        assert completion.retry_delay_seconds is None
+        assert completion.next_retry_at is None
+        assert completion.file_status == PersistentFileStatus.FAILED
 
     orchestrator.storage.store.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("error", "retryable"),
+    ("error", "retryable", "category", "error_code"),
     [
-        (StorageError("Storage unavailable"), True),
-        (StorageConflictError("Object conflict"), False),
+        (
+            StorageError(
+                "Storage unavailable",
+                http_status=503,
+                provider_code="ServiceUnavailable",
+            ),
+            True,
+            ErrorCategory.STORAGE_AVAILABILITY,
+            ErrorCode.STORAGE_UNAVAILABLE,
+        ),
+        (
+            StorageConflictError("Object conflict"),
+            False,
+            ErrorCategory.STORAGE_CONFLICT,
+            ErrorCode.STORAGE_CONFLICT,
+        ),
+        (
+            StorageError(
+                "Access denied",
+                http_status=403,
+                provider_code="AccessDenied",
+            ),
+            False,
+            ErrorCategory.AUTHORIZATION,
+            ErrorCode.STORAGE_ACCESS_DENIED,
+        ),
+        (
+            StorageError(
+                "Rate limited",
+                http_status=503,
+                provider_code="SlowDown",
+            ),
+            True,
+            ErrorCategory.RATE_LIMIT,
+            ErrorCode.STORAGE_THROTTLED,
+        ),
+        (
+            StorageError(
+                "Network failure",
+                error_code=ErrorCode.STORAGE_NETWORK_ERROR,
+            ),
+            True,
+            ErrorCategory.NETWORK,
+            ErrorCode.STORAGE_NETWORK_ERROR,
+        ),
+        (
+            StorageError("Unknown storage failure"),
+            False,
+            ErrorCategory.UNKNOWN,
+            ErrorCode.UNKNOWN_STORAGE_ERROR,
+        ),
     ],
 )
 def test_process_storage_failure(
@@ -628,8 +753,10 @@ def test_process_storage_failure(
     processing_context,
     error,
     retryable,
+    category,
+    error_code,
 ):
-    context, _, archive_path = processing_context
+    context, claim, archive_path = processing_context
 
     orchestrator.storage.store.side_effect = error
 
@@ -642,11 +769,27 @@ def test_process_storage_failure(
     assert context.failed_count == 1
     assert archive_path.exists()
 
-    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+    saved_claim, completion = orchestrator.repository.finish_attempt.call_args.args
 
+    assert saved_claim == claim
     assert completion.outcome == AttemptOutcome.STORAGE_FAILED
     assert completion.retryable == retryable
-    assert (completion.next_retry_at is not None) == retryable
+    assert completion.http_status == error.http_status
+    assert completion.error_category == category.value
+    assert completion.error_code == error_code.value
+    assert completion.failure_number == 1
+
+    if retryable:
+        assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+        assert completion.retry_delay_seconds == 60.0
+        assert completion.next_retry_at is not None
+        assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+    else:
+        assert completion.retry_reason == RetryReason.NON_RETRYABLE_ERROR
+        assert completion.retry_delay_seconds is None
+        assert completion.next_retry_at is None
+        assert completion.file_status == PersistentFileStatus.FAILED
 
 
 def test_lease_lost_before_download(
@@ -1548,3 +1691,234 @@ def test_run_deduplicates_manifest_and_backlog(
 
     assert kwargs["discovered_count"] == 1
     assert kwargs["skipped_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("attempt_number", "previous_failure_count", "expected_delay"),
+    [
+        (1, 0, 60.0),
+        (2, 1, 120.0),
+        (3, 2, 240.0),
+        (5, 4, 960.0),
+        (8, 2, 240.0),
+        (15, 0, 60.0),
+        (20, 8, 3600.0),
+    ],
+)
+def test_retry_uses_persistent_failure_count(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_number,
+    previous_failure_count,
+    expected_delay,
+):
+    context, original_claim, _ = processing_context
+
+    claim = AttemptClaim.model_validate(
+        {
+            **original_claim.model_dump(),
+            "attempt_number": attempt_number,
+            "previous_failure_count": previous_failure_count,
+        }
+    )
+
+    orchestrator.repository.claim_file.return_value = claim
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "Source unavailable",
+        retryable=True,
+        http_status=404,
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    saved_claim, completion = orchestrator.repository.finish_attempt.call_args.args
+
+    assert saved_claim == claim
+    assert completion.failure_number == previous_failure_count + 1
+    assert completion.retryable is True
+    assert completion.retry_delay_seconds == expected_delay
+    assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+    assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["download", "storage"],
+)
+def test_retry_budget_exhaustion(
+    orchestrator,
+    source_file,
+    processing_context,
+    failure_stage,
+):
+    context, original_claim, archive_path = processing_context
+
+    max_failures = orchestrator.settings.retry_max_failures
+
+    claim = AttemptClaim.model_validate(
+        {
+            **original_claim.model_dump(),
+            "attempt_number": max_failures + 5,
+            "previous_failure_count": max_failures - 1,
+        }
+    )
+
+    orchestrator.repository.claim_file.return_value = claim
+
+    if failure_stage == "download":
+        orchestrator.collector.download.side_effect = DownloadError(
+            "Source unavailable",
+            retryable=True,
+            http_status=404,
+        )
+
+        expected_outcome = AttemptOutcome.DOWNLOAD_FAILED
+
+    else:
+        orchestrator.storage.store.side_effect = StorageError(
+            "Storage unavailable",
+            http_status=503,
+            provider_code="ServiceUnavailable",
+        )
+
+        expected_outcome = AttemptOutcome.STORAGE_FAILED
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+    assert context.failed_count == 1
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.outcome == expected_outcome
+    assert completion.failure_number == max_failures
+    assert completion.retryable is False
+    assert completion.retry_reason == RetryReason.RETRY_BUDGET_EXHAUSTED
+    assert completion.retry_delay_seconds is None
+    assert completion.next_retry_at is None
+    assert completion.file_status == PersistentFileStatus.FAILED
+
+    if failure_stage == "storage":
+        assert archive_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("http_status", "legacy_retryable", "expected_retryable"),
+    [
+        (404, False, True),
+        (403, True, False),
+        (429, False, True),
+    ],
+)
+def test_classifier_controls_retry_eligibility(
+    orchestrator,
+    source_file,
+    processing_context,
+    http_status,
+    legacy_retryable,
+    expected_retryable,
+):
+    context, _, _ = processing_context
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "Download failed",
+        retryable=legacy_retryable,
+        http_status=http_status,
+    )
+
+    orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.retryable == expected_retryable
+
+
+def test_storage_inspection_failure_is_classified(
+    orchestrator,
+    source_file,
+    processing_context,
+):
+    context, _, _ = processing_context
+
+    orchestrator.storage.exists.side_effect = StorageError(
+        "Storage unavailable",
+        http_status=503,
+        provider_code="ServiceUnavailable",
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.outcome == AttemptOutcome.STORAGE_FAILED
+    assert completion.error_code == ErrorCode.STORAGE_UNAVAILABLE
+    assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+    assert completion.retryable is True
+    assert completion.failure_number == 1
+
+    orchestrator.collector.download.assert_not_called()
+    orchestrator.storage.store.assert_not_called()
+
+
+def test_retry_delay_is_independent_of_lease_recovery(
+    orchestrator,
+    source_file,
+    processing_context,
+):
+    context, _, _ = processing_context
+
+    orchestrator.settings.lease_recovery_delay_seconds = 5
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "Source unavailable",
+        retryable=True,
+        http_status=404,
+    )
+
+    orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.retry_delay_seconds == 60.0
+    assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+
+
+def test_orchestrator_accepts_custom_retry_dependencies(
+    orchestrator,
+):
+    classifier = Mock()
+    policy = Mock(spec=RetryPolicy)
+
+    custom_orchestrator = IngestionOrchestrator(
+        collector=orchestrator.collector,
+        storage=orchestrator.storage,
+        repository=orchestrator.repository,
+        settings=orchestrator.settings,
+        target=orchestrator.target,
+        error_classifier=classifier,
+        retry_policy=policy,
+    )
+
+    assert custom_orchestrator.error_classifier is classifier
+    assert custom_orchestrator.retry_policy is policy
