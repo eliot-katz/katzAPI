@@ -48,6 +48,7 @@ def orchestrator():
     repository.create_run.return_value = uuid4()
     repository.recover_expired_runs.return_value = 0
     repository.recover_expired_attempts.return_value = 0
+    repository.list_pending_files.return_value = []
 
     return IngestionOrchestrator(
         collector=Mock(),
@@ -1365,3 +1366,185 @@ def test_run_and_attempt_heartbeats_during_download(
 
     orchestrator.repository.finish_attempt.assert_called_once()
     orchestrator.repository.finish_run.assert_called_once()
+
+
+def test_prepare_work_queue_manifest_only(
+    orchestrator,
+    batch,
+):
+    context = orchestrator.start_run()
+
+    files = orchestrator.prepare_work_queue(
+        context,
+        [batch],
+    )
+
+    assert files == batch.files
+    assert context.discovered_count == len(batch.files)
+
+    orchestrator.repository.list_pending_files.assert_called_once_with(
+        source=orchestrator.source,
+        target_id=context.target_id,
+        limit=orchestrator.settings.backlog_batch_size,
+    )
+
+
+def test_prepare_work_queue_backlog_only(
+    orchestrator,
+    source_file,
+):
+    context = orchestrator.start_run()
+
+    orchestrator.repository.list_pending_files.return_value = [source_file]
+
+    files = orchestrator.prepare_work_queue(
+        context,
+        [],
+    )
+
+    assert files == [source_file]
+    assert context.discovered_count == 1
+
+
+def test_prepare_work_queue_deduplicates_files(
+    orchestrator,
+    batch,
+    source_file,
+):
+    context = orchestrator.start_run()
+
+    orchestrator.repository.list_pending_files.return_value = [source_file]
+
+    files = orchestrator.prepare_work_queue(
+        context,
+        [batch],
+    )
+
+    assert files == [source_file]
+    assert context.discovered_count == 1
+
+
+def test_prepare_work_queue_preserves_missing_count(
+    orchestrator,
+    batch,
+):
+    context = orchestrator.start_run()
+    context.missing_count = 2
+
+    orchestrator.prepare_work_queue(
+        context,
+        [batch],
+    )
+
+    assert context.missing_count == 2
+
+
+def test_prepare_work_queue_repository_failure(
+    orchestrator,
+):
+    context = orchestrator.start_run()
+
+    orchestrator.repository.list_pending_files.side_effect = RepositoryError("Database unavailable")
+
+    with pytest.raises(
+        RepositoryError,
+        match="Database unavailable",
+    ):
+        orchestrator.prepare_work_queue(
+            context,
+            [],
+        )
+
+    assert context.processed_count == 0
+
+
+def test_prepare_work_queue_after_processing(
+    orchestrator,
+):
+    context = orchestrator.start_run()
+    context.discovered_count = 1
+
+    context.record_outcome(FileProcessingOutcome.STORED)
+
+    with pytest.raises(
+        ValueError,
+        match="after processing has started",
+    ):
+        orchestrator.prepare_work_queue(
+            context,
+            [],
+        )
+
+
+def test_run_processes_backlog(
+    orchestrator,
+    source_file,
+):
+    orchestrator.collector.discover_latest.return_value = []
+
+    orchestrator.repository.list_pending_files.return_value = [source_file]
+
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.return_value = True
+
+    assert orchestrator.run() == 0
+
+    orchestrator.repository.claim_file.assert_called_once()
+
+    kwargs = orchestrator.repository.finish_run.call_args.kwargs
+
+    assert kwargs["status"] == RunStatus.COMPLETED
+    assert kwargs["discovered_count"] == 1
+    assert kwargs["skipped_count"] == 1
+
+
+def test_run_processes_backlog_after_discovery_failure(
+    orchestrator,
+    source_file,
+):
+    orchestrator.collector.discover_latest.side_effect = DiscoveryError("Manifest unavailable")
+
+    orchestrator.repository.list_pending_files.return_value = [source_file]
+
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.return_value = True
+
+    assert orchestrator.run() == 1
+
+    kwargs = orchestrator.repository.finish_run.call_args.kwargs
+
+    assert kwargs["status"] == RunStatus.PARTIAL
+    assert kwargs["discovered_count"] == 1
+    assert kwargs["skipped_count"] == 1
+    assert kwargs["error_message"] is not None
+
+
+def test_run_deduplicates_manifest_and_backlog(
+    orchestrator,
+    batch,
+    source_file,
+):
+    orchestrator.collector.discover_latest.return_value = [batch]
+
+    orchestrator.repository.list_pending_files.return_value = [source_file]
+
+    orchestrator.repository.claim_file.return_value = None
+
+    orchestrator.repository.get_file_status.return_value = PersistentFileStatus.STORED
+
+    orchestrator.storage.exists.return_value = True
+
+    orchestrator.run()
+
+    orchestrator.repository.claim_file.assert_called_once()
+
+    kwargs = orchestrator.repository.finish_run.call_args.kwargs
+
+    assert kwargs["discovered_count"] == 1
+    assert kwargs["skipped_count"] == 1

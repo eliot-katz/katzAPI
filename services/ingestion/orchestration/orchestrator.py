@@ -20,6 +20,9 @@ from services.ingestion.orchestration.outcomes import (
     FileProcessingOutcome,
 )
 from services.ingestion.orchestration.target import IngestionTarget
+from services.ingestion.orchestration.work_queue import (
+    build_work_queue,
+)
 from services.ingestion.repositories.base import IngestionRepository
 from services.ingestion.storage.base import StorageBackend
 from shared.contracts.ingestion import DataSource, PublicationBatch, SourceFile
@@ -74,6 +77,8 @@ class IngestionOrchestrator:
             with run_heartbeat:
                 self._check_heartbeats(run_heartbeat)
 
+                batches: list[PublicationBatch] = []
+
                 try:
                     batches = self.discover(
                         context,
@@ -81,32 +86,34 @@ class IngestionOrchestrator:
                     )
 
                 except DiscoveryError as error:
-                    self._check_heartbeats(run_heartbeat)
-
                     context.discovery_failed = True
-                    context.error_message = str(error) or "Source discovery failed"
-
-                    batches = []
+                    context.error_message = str(error)
 
                     logger.warning(
-                        "Source discovery failed: run_id=%s error=%s",
+                        "Manifest discovery failed: run_id=%s error=%s",
                         context.run_id,
                         type(error).__name__,
                     )
 
-                for batch in batches:
-                    for source_file in batch.files:
-                        self._check_heartbeats(run_heartbeat)
+                run_heartbeat.check()
 
-                        self.process_file(
-                            context,
-                            source_file,
-                            run_heartbeat=run_heartbeat,
-                        )
+                work_queue = self.prepare_work_queue(
+                    context,
+                    batches,
+                )
 
-                self._check_heartbeats(run_heartbeat)
+                run_heartbeat.check()
 
-            self._check_heartbeats(run_heartbeat)
+                for source_file in work_queue:
+                    run_heartbeat.check()
+
+                    self.process_file(
+                        context,
+                        source_file,
+                        run_heartbeat=run_heartbeat,
+                    )
+
+                    run_heartbeat.check()
 
             return self.finish_run(context)
 
@@ -584,3 +591,41 @@ class IngestionOrchestrator:
             interval_seconds=(self.settings.lease_heartbeat_seconds),
             shutdown_timeout_seconds=(self.settings.heartbeat_shutdown_timeout_seconds),
         )
+
+    def prepare_work_queue(
+        self,
+        context: RunContext,
+        batches: list[PublicationBatch],
+    ) -> list[SourceFile]:
+        """Build the work queue for the current ingestion run."""
+        if context.target_id != self.target.target_id:
+            raise ValueError("Run target mismatch")
+
+        if context.processed_count != 0:
+            raise ValueError("Cannot prepare work queue after processing has started")
+
+        discovered_files = [source_file for batch in batches for source_file in batch.files]
+
+        pending_files = self.repository.list_pending_files(
+            source=self.source,
+            target_id=self.target.target_id,
+            limit=self.settings.backlog_batch_size,
+        )
+
+        work_queue = build_work_queue(
+            discovered_files=discovered_files,
+            pending_files=pending_files,
+        )
+
+        context.discovered_count = len(work_queue)
+
+        logger.info(
+            "Work queue prepared: run_id=%s manifest_files=%s "
+            "backlog_candidates=%s unique_files=%s",
+            context.run_id,
+            len(discovered_files),
+            len(pending_files),
+            len(work_queue),
+        )
+
+        return work_queue

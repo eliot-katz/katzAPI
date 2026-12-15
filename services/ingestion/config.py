@@ -100,6 +100,12 @@ class IngestionSettings(BaseSettings):
         gt=0,
     )
 
+    backlog_batch_size: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+    )
+
     environment: str = "dev"
 
     @model_validator(mode="after")

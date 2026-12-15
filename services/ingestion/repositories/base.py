@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from uuid import UUID
 
-from shared.contracts.ingestion import SourceFile
+from shared.contracts.ingestion import DataSource, SourceFile
 from shared.contracts.persistence import (
     AttemptClaim,
     AttemptCompletion,
@@ -129,4 +129,15 @@ class IngestionRepository(ABC):
         target_id: str,
     ) -> PersistentFileStatus | None:
         """Return the current persistent status of a registered file."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_pending_files(
+        self,
+        *,
+        source: DataSource,
+        target_id: str,
+        limit: int = 100,
+    ) -> list[SourceFile]:
+        """Return registered files eligible for ingestion."""
         raise NotImplementedError

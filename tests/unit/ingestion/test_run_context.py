@@ -144,3 +144,14 @@ def test_record_too_many_outcomes(context):
 
     with pytest.raises(ValueError, match="more outcomes"):
         context.record_outcome(FileProcessingOutcome.SKIPPED)
+
+
+def test_discovery_failure_with_backlog_success(context):
+    context.discovery_failed = True
+    context.error_message = "Manifest unavailable"
+
+    context.discovered_count = 2
+    context.stored_count = 1
+    context.skipped_count = 1
+
+    assert context.final_status() == RunStatus.PARTIAL

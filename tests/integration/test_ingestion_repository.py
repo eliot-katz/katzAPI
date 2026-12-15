@@ -3908,3 +3908,308 @@ def test_get_recovered_file_status(
     )
 
     assert status == PersistentFileStatus.RETRY_PENDING
+
+
+def test_backlog_includes_discovered_file(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    files = repository.list_pending_files(
+        source=source_file.source,
+        target_id=target_id,
+    )
+
+    assert files == [source_file]
+
+
+def test_backlog_excludes_in_progress_file(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    assert (
+        repository.list_pending_files(
+            source=source_file.source,
+            target_id=target_id,
+        )
+        == []
+    )
+
+
+def test_backlog_excludes_stored_file(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.STORED,
+        ),
+    )
+
+    assert (
+        repository.list_pending_files(
+            source=source_file.source,
+            target_id=target_id,
+        )
+        == []
+    )
+
+
+def test_backlog_excludes_permanent_failure(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.DOWNLOAD_FAILED,
+            retryable=False,
+            http_status=403,
+            error_code="DownloadError",
+            error_message="Forbidden",
+        ),
+    )
+
+    assert (
+        repository.list_pending_files(
+            source=source_file.source,
+            target_id=target_id,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "retry_delay",
+    [-60, 3600],
+)
+def test_backlog_retry_eligibility(
+    repository,
+    registered_file,
+    retry_delay,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(
+            outcome=AttemptOutcome.DOWNLOAD_FAILED,
+            retryable=True,
+            next_retry_at=(datetime.now(UTC) + timedelta(seconds=retry_delay)),
+            http_status=404,
+            error_code="DownloadError",
+            error_message="Archive not available",
+        ),
+    )
+
+    files = repository.list_pending_files(
+        source=source_file.source,
+        target_id=target_id,
+    )
+
+    if retry_delay < 0:
+        assert files == [source_file]
+    else:
+        assert files == []
+
+
+def test_backlog_target_isolation(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    assert (
+        repository.list_pending_files(
+            source=source_file.source,
+            target_id=f"{target_id}-other",
+        )
+        == []
+    )
+
+
+def test_backlog_respects_limit(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    register_additional_file(
+        repository,
+        registered_file,
+    )
+
+    files = repository.list_pending_files(
+        source=source_file.source,
+        target_id=target_id,
+        limit=1,
+    )
+
+    assert len(files) == 1
+
+    all_files = repository.list_pending_files(
+        source=source_file.source,
+        target_id=target_id,
+        limit=100,
+    )
+
+    assert len(all_files) == 2
+    assert files == all_files[:1]
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 1001])
+def test_invalid_backlog_limit(
+    repository,
+    registered_file,
+    limit,
+):
+    source_file, target_id, _ = registered_file
+
+    with pytest.raises(
+        ValueError,
+        match="Backlog limit",
+    ):
+        repository.list_pending_files(
+            source=source_file.source,
+            target_id=target_id,
+            limit=limit,
+        )
+
+
+def test_backlog_includes_recovered_file(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    expire_lease(repository, claim)
+
+    assert (
+        repository.recover_expired_attempts(
+            target_id=target_id,
+        )
+        == 1
+    )
+
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE ingestion.files
+            SET next_retry_at =
+                clock_timestamp() - INTERVAL '1 minute'
+            WHERE file_id = %s
+              AND target_id = %s
+            """,
+            (source_file.file_id, target_id),
+        )
+
+    files = repository.list_pending_files(
+        source=source_file.source,
+        target_id=target_id,
+    )
+
+    assert files == [source_file]
+
+
+def test_backlog_prioritizes_oldest_publication(
+    repository,
+    registered_file,
+):
+    source_file, target_id, _ = registered_file
+
+    older_timestamp = source_file.publication_timestamp - timedelta(hours=1)
+
+    older_filename = f"{older_timestamp:%Y%m%d%H%M%S}.export.CSV.zip"
+
+    older_file = SourceFile(
+        source=source_file.source,
+        dataset=source_file.dataset,
+        publication_timestamp=older_timestamp,
+        filename=older_filename,
+        url=(f"https://data.gdeltproject.org/gdeltv2/{older_filename}"),
+        expected_size=1000,
+        checksum="b" * 32,
+    )
+
+    try:
+        repository.register_publication(
+            source=older_file.source,
+            publication_timestamp=older_timestamp,
+        )
+
+        repository.register_file(
+            older_file,
+            target_id=target_id,
+            storage_backend="local",
+            storage_bucket="bronze",
+        )
+
+        files = repository.list_pending_files(
+            source=source_file.source,
+            target_id=target_id,
+        )
+
+        assert files == [older_file, source_file]
+
+    finally:
+        with repository._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM ingestion.files
+                WHERE file_id = %s
+                  AND target_id = %s
+                """,
+                (older_file.file_id, target_id),
+            )
+
+            connection.execute(
+                """
+                DELETE FROM ingestion.publications p
+                WHERE p.source = %s
+                  AND p.publication_timestamp = %s
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ingestion.files f
+                      WHERE f.source = p.source
+                        AND f.publication_timestamp =
+                            p.publication_timestamp
+                  )
+                """,
+                (
+                    older_file.source.value,
+                    older_timestamp,
+                ),
+            )

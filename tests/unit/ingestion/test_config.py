@@ -119,3 +119,19 @@ def test_invalid_heartbeat_shutdown_timeout(timeout):
         IngestionSettings(
             heartbeat_shutdown_timeout_seconds=timeout,
         )
+
+
+def test_valid_backlog_batch_size():
+    settings = IngestionSettings(
+        backlog_batch_size=50,
+    )
+
+    assert settings.backlog_batch_size == 50
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1001])
+def test_invalid_backlog_batch_size(limit):
+    with pytest.raises(ValidationError):
+        IngestionSettings(
+            backlog_batch_size=limit,
+        )

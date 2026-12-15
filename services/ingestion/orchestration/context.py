@@ -37,18 +37,13 @@ class RunContext:
         return self.failed_count + self.deferred_count + self.missing_count
 
     def final_status(self) -> RunStatus:
-        """Determine the terminal status of the execution."""
-
         if self.processed_count != self.discovered_count:
             raise ValueError("Cannot finalize a run with unprocessed files")
-
-        if self.discovery_failed:
-            return RunStatus.FAILED
 
         if self.successful_count == 0:
             return RunStatus.FAILED
 
-        if self.unresolved_count > 0 or self.error_message:
+        if self.discovery_failed or self.unresolved_count > 0 or self.error_message:
             return RunStatus.PARTIAL
 
         return RunStatus.COMPLETED

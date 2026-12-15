@@ -1051,3 +1051,59 @@ class PostgresIngestionRepository(IngestionRepository):
             return None
 
         return PersistentFileStatus(row[0])
+
+    def list_pending_files(
+        self,
+        *,
+        source: DataSource,
+        target_id: str,
+        limit: int = 100,
+    ) -> list[SourceFile]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("Backlog limit must be between 1 and 1000")
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    source,
+                    dataset,
+                    publication_timestamp,
+                    filename,
+                    source_url,
+                    expected_size,
+                    checksum
+                FROM ingestion.files
+                WHERE source = %s
+                AND target_id = %s
+                AND (
+                    status = 'discovered'
+                    OR (
+                        status = 'retry_pending'
+                        AND next_retry_at <= statement_timestamp()
+                    )
+                )
+                ORDER BY
+                    publication_timestamp ASC,
+                    file_id ASC
+                LIMIT %s
+                """,
+                (
+                    source.value,
+                    target_id,
+                    limit,
+                ),
+            ).fetchall()
+
+        return [
+            SourceFile(
+                source=row[0],
+                dataset=row[1],
+                publication_timestamp=row[2],
+                filename=row[3],
+                url=row[4],
+                expected_size=row[5],
+                checksum=row[6],
+            )
+            for row in rows
+        ]
