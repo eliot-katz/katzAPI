@@ -17,6 +17,7 @@ RUN groupadd --system appgroup \
 COPY --chown=appuser:appgroup services/api ./services/api
 COPY --chown=appuser:appgroup services/__init__.py ./services/__init__.py
 COPY --chown=appuser:appgroup infrastructure/storage/init_buckets.py ./scripts/init_buckets.py
+COPY --chown=appuser:appgroup shared ./shared
 
 USER appuser
 
