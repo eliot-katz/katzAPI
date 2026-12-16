@@ -139,6 +139,21 @@ class IngestionSettings(BaseSettings):
         allow_inf_nan=False,
     )
 
+    # HTTP cache-aware retry policy
+    retry_cache_aware_enabled: bool = True
+
+    retry_cache_safety_margin_seconds: int = Field(
+        default=30,
+        ge=0,
+        le=3600,
+    )
+
+    retry_cache_max_delay_seconds: int = Field(
+        default=86400,
+        ge=1,
+        le=604800,
+    )
+
     environment: str = "dev"
 
     @model_validator(mode="after")
@@ -157,6 +172,9 @@ class IngestionSettings(BaseSettings):
 
         if self.retry_initial_delay_seconds > self.retry_max_delay_seconds:
             raise ValueError("Initial retry delay cannot exceed maximum retry delay")
+
+        if self.retry_cache_safety_margin_seconds > self.retry_cache_max_delay_seconds:
+            raise ValueError("Cache safety margin cannot exceed maximum cache delay")
 
         return self
 

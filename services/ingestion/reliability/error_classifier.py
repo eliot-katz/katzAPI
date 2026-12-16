@@ -7,6 +7,7 @@ from services.ingestion.exceptions import (
     StorageConflictError,
     StorageError,
 )
+from services.ingestion.reliability.http_cache import HttpCacheInfo
 
 
 class ErrorCategory(StrEnum):
@@ -64,6 +65,7 @@ class ClassifiedError:
     retryable: bool
     message: str
     http_status: int | None = None
+    cache_info: HttpCacheInfo | None = None
 
 
 class ErrorClassifier:
@@ -95,6 +97,7 @@ class ErrorClassifier:
                 retryable=retryable,
                 message=message,
                 http_status=status,
+                cache_info=error.cache_info,
             )
 
         if error.error_code == ErrorCode.ARCHIVE_SIZE_LIMIT:

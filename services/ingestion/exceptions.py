@@ -1,3 +1,6 @@
+from services.ingestion.reliability.http_cache import HttpCacheInfo
+
+
 class IngestionError(Exception):
     """Base exception for ingestion failures."""
 
@@ -20,12 +23,14 @@ class DownloadError(IngestionError):
         retryable: bool = False,
         http_status: int | None = None,
         error_code: str | None = None,
+        cache_info: HttpCacheInfo | None = None,
     ):
         super().__init__(message)
 
         self.retryable = retryable
         self.http_status = http_status
         self.error_code = error_code
+        self.cache_info = cache_info
 
 
 class StorageError(IngestionError):
