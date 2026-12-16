@@ -8,6 +8,7 @@ from enum import StrEnum
 from services.ingestion.config import IngestionSettings
 from services.ingestion.reliability.error_classifier import (
     ClassifiedError,
+    ErrorCode,
 )
 
 
@@ -29,6 +30,10 @@ class RetryDecision:
     delay_seconds: float | None = None
     next_retry_at: datetime | None = None
 
+    backoff_delay_seconds: float | None = None
+    cache_delay_seconds: float | None = None
+    cache_expires_at: datetime | None = None
+
     def __post_init__(self):
         if self.failure_count < 1:
             raise ValueError("Failure count must be positive")
@@ -46,16 +51,67 @@ class RetryDecision:
             if self.next_retry_at is None or self.next_retry_at.utcoffset() is None:
                 raise ValueError("Scheduled retry requires a timezone-aware timestamp")
 
+            self._validate_delay_breakdown()
+
         else:
             if self.reason == RetryReason.RETRY_SCHEDULED:
                 raise ValueError("Rejected retry cannot have a scheduled reason")
 
-            if self.delay_seconds is not None or self.next_retry_at is not None:
+            if (
+                self.delay_seconds is not None
+                or self.next_retry_at is not None
+                or self.backoff_delay_seconds is not None
+                or self.cache_delay_seconds is not None
+                or self.cache_expires_at is not None
+            ):
                 raise ValueError("Rejected retry cannot contain scheduling information")
+
+    def _validate_delay_breakdown(self) -> None:
+        """Validate optional retry delay diagnostics."""
+
+        if self.backoff_delay_seconds is not None:
+            if not math.isfinite(self.backoff_delay_seconds) or self.backoff_delay_seconds <= 0:
+                raise ValueError("Backoff delay must be finite and positive")
+
+        if self.cache_delay_seconds is not None:
+            if not math.isfinite(self.cache_delay_seconds) or self.cache_delay_seconds <= 0:
+                raise ValueError("Cache delay must be finite and positive")
+
+            if self.backoff_delay_seconds is None:
+                raise ValueError("Cache delay requires a backoff delay")
+
+            if self.cache_expires_at is None:
+                raise ValueError("Cache delay requires an expiration timestamp")
+
+        if self.cache_expires_at is not None:
+            if self.cache_expires_at.utcoffset() is None:
+                raise ValueError("Cache expiration must be timezone-aware")
+
+            if self.cache_delay_seconds is None:
+                raise ValueError("Cache expiration requires a cache delay")
+
+        if self.backoff_delay_seconds is not None:
+            expected_delay = max(
+                self.backoff_delay_seconds,
+                self.cache_delay_seconds or 0.0,
+            )
+
+            if self.delay_seconds != expected_delay:
+                raise ValueError("Final delay must match the maximum component delay")
+
+    @property
+    def cache_applied(self) -> bool:
+        """Whether HTTP cache information increased the retry delay."""
+
+        return (
+            self.cache_delay_seconds is not None
+            and self.backoff_delay_seconds is not None
+            and self.cache_delay_seconds > self.backoff_delay_seconds
+        )
 
 
 class RetryPolicy:
-    """Evaluate retry eligibility and calculate bounded backoff."""
+    """Evaluate retry eligibility and calculate cache-aware backoff."""
 
     def __init__(
         self,
@@ -68,6 +124,9 @@ class RetryPolicy:
         self.max_delay = settings.retry_max_delay_seconds
         self.backoff_factor = settings.retry_backoff_factor
         self.jitter_ratio = settings.retry_jitter_ratio
+        self.cache_aware_enabled = settings.retry_cache_aware_enabled
+        self.cache_safety_margin = settings.retry_cache_safety_margin_seconds
+        self.cache_max_delay = settings.retry_cache_max_delay_seconds
 
         self._random_uniform = random_uniform if random_uniform is not None else random.uniform
 
@@ -129,6 +188,46 @@ class RetryPolicy:
 
         return delay
 
+    def calculate_cache_delay(
+        self,
+        error: ClassifiedError,
+        *,
+        now: datetime,
+    ) -> float | None:
+        """Calculate a bounded retry delay from HTTP cache freshness."""
+
+        if now.utcoffset() is None:
+            raise ValueError("Current timestamp must be timezone-aware")
+
+        if not self.cache_aware_enabled:
+            return None
+
+        if not error.retryable:
+            return None
+
+        if error.http_status != 404 or error.code != ErrorCode.SOURCE_NOT_FOUND:
+            return None
+
+        cache_info = error.cache_info
+
+        if cache_info is None:
+            return None
+
+        if not cache_info.is_fresh:
+            return None
+
+        remaining_seconds = (cache_info.expires_at - now.astimezone(UTC)).total_seconds()
+
+        if remaining_seconds <= 0:
+            return None
+
+        delay = remaining_seconds + self.cache_safety_margin
+
+        return min(
+            delay,
+            float(self.cache_max_delay),
+        )
+
     def evaluate(
         self,
         error: ClassifiedError,
@@ -159,12 +258,31 @@ class RetryPolicy:
                 failure_count=failure_count,
             )
 
-        delay = self.calculate_delay(failure_count)
+        backoff_delay = self.calculate_delay(failure_count)
+
+        cache_delay = self.calculate_cache_delay(
+            error,
+            now=now,
+        )
+
+        final_delay = max(
+            backoff_delay,
+            cache_delay or 0.0,
+        )
+
+        cache_expires_at = (
+            error.cache_info.expires_at
+            if cache_delay is not None and error.cache_info is not None
+            else None
+        )
 
         return RetryDecision(
             should_retry=True,
             reason=RetryReason.RETRY_SCHEDULED,
             failure_count=failure_count,
-            delay_seconds=delay,
-            next_retry_at=now + timedelta(seconds=delay),
+            delay_seconds=final_delay,
+            next_retry_at=now + timedelta(seconds=final_delay),
+            backoff_delay_seconds=backoff_delay,
+            cache_delay_seconds=cache_delay,
+            cache_expires_at=cache_expires_at,
         )
