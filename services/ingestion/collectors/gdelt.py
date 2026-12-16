@@ -20,6 +20,7 @@ from services.ingestion.exceptions import (
     ManifestParseError,
 )
 from services.ingestion.reliability.error_classifier import ErrorCode
+from services.ingestion.reliability.http_cache import parse_http_cache
 from shared.contracts.ingestion import (
     DatasetType,
     DataSource,
@@ -234,6 +235,8 @@ class GdeltCollector(BaseCollector):
                     follow_redirects=False,
                     headers={"Accept-Encoding": "identity"},
                 ) as response:
+                    received_at = datetime.now(UTC)
+
                     response.raise_for_status()
 
                     for chunk in response.iter_bytes(chunk_size=self.settings.chunk_size):
@@ -268,13 +271,18 @@ class GdeltCollector(BaseCollector):
 
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-
             retryable = status in {404, 408, 429} or 500 <= status < 600
+
+            cache_info = parse_http_cache(
+                exc.response.headers,
+                received_at=received_at,
+            )
 
             raise DownloadError(
                 f"HTTP {status}: {source_file.filename}",
                 retryable=retryable,
                 http_status=status,
+                cache_info=cache_info,
             ) from exc
 
         except httpx.TimeoutException as exc:
