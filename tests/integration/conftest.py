@@ -89,6 +89,7 @@ class FakeGdeltServer:
 
         self.manifest_available = True
         self.download_status_code = 200
+        self.download_headers: dict[str, str] = {}
 
         self.manifest_requests = 0
         self.download_requests = 0
@@ -113,11 +114,14 @@ class FakeGdeltServer:
         if str(request.url) == str(self.archive.source_file.url):
             self.download_requests += 1
 
-            self.download_status_history.append(self.download_status_code)
+            self.download_status_history.append(
+                self.download_status_code,
+            )
 
             if self.download_status_code != 200:
                 return httpx.Response(
                     self.download_status_code,
+                    headers=self.download_headers,
                 )
 
             return httpx.Response(
@@ -125,6 +129,7 @@ class FakeGdeltServer:
                 content=self.archive.content,
                 headers={
                     "Content-Type": "application/zip",
+                    **self.download_headers,
                 },
             )
 
@@ -157,6 +162,9 @@ def settings(tmp_path: Path):
         retry_max_delay_seconds=3600,
         retry_backoff_factor=2.0,
         retry_jitter_ratio=0.0,
+        retry_cache_aware_enabled=True,
+        retry_cache_safety_margin_seconds=30,
+        retry_cache_max_delay_seconds=86400,
     )
 
 
