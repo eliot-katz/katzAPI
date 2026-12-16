@@ -523,26 +523,32 @@ class PostgresIngestionRepository(IngestionRepository):
 
             cursor = connection.execute(
                 """
-                UPDATE ingestion.attempts
-                SET
-                    finished_at = clock_timestamp(),
-                    outcome = %s,
-                    http_status = %s,
-                    error_code = %s,
-                    error_message = %s,
-                    retryable = %s,
-                    error_category = %s,
-                    failure_number = %s,
-                    retry_reason = %s,
-                    retry_delay_seconds = %s,
-                    next_retry_at = %s
-                WHERE attempt_id = %s
-                    AND file_id = %s
-                    AND target_id = %s
-                    AND run_id = %s
-                    AND attempt_number = %s
-                    AND outcome = 'running'
-                """,
+                            UPDATE ingestion.attempts
+                            SET
+                                finished_at = clock_timestamp(),
+                                outcome = %s,
+                                http_status = %s,
+                                error_code = %s,
+                                error_message = %s,
+                                retryable = %s,
+                                error_category = %s,
+                                failure_number = %s,
+                                retry_reason = %s,
+                                retry_delay_seconds = %s,
+                                next_retry_at = %s,
+                                retry_backoff_seconds = %s,
+                                retry_cache_delay_seconds = %s,
+                                cache_expires_at = %s,
+                                cache_age_seconds = %s,
+                                cache_freshness_lifetime_seconds = %s,
+                                cache_freshness_source = %s
+                            WHERE attempt_id = %s
+                                AND file_id = %s
+                                AND target_id = %s
+                                AND run_id = %s
+                                AND attempt_number = %s
+                                AND outcome = 'running'
+                            """,
                 (
                     completion.outcome.value,
                     completion.http_status,
@@ -554,6 +560,12 @@ class PostgresIngestionRepository(IngestionRepository):
                     completion.retry_reason,
                     completion.retry_delay_seconds,
                     (completion.next_retry_at if completion.retry_reason is not None else None),
+                    completion.retry_backoff_seconds,
+                    completion.retry_cache_delay_seconds,
+                    completion.cache_expires_at,
+                    completion.cache_age_seconds,
+                    completion.cache_freshness_lifetime_seconds,
+                    completion.cache_freshness_source,
                     claim.attempt_id,
                     claim.file_id,
                     claim.target_id,

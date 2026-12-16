@@ -1,8 +1,10 @@
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     Field,
     field_validator,
@@ -103,6 +105,41 @@ class AttemptCompletion(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
+
+    retry_backoff_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+    )
+
+    retry_cache_delay_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+    )
+
+    cache_expires_at: AwareDatetime | None = None
+
+    cache_age_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+    )
+
+    cache_freshness_lifetime_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+    )
+
+    cache_freshness_source: (
+        Literal[
+            "s-maxage",
+            "max-age",
+            "expires",
+        ]
+        | None
+    ) = None
 
     @field_validator("next_retry_at")
     @classmethod
@@ -213,3 +250,99 @@ class AttemptCompletion(BaseModel):
             return PersistentFileStatus.RETRY_PENDING
 
         return PersistentFileStatus.FAILED
+
+    @model_validator(mode="after")
+    def validate_cache_observation(self):
+        """Validate optional HTTP cache observations."""
+
+        observation_fields = (
+            self.cache_expires_at,
+            self.cache_age_seconds,
+            self.cache_freshness_lifetime_seconds,
+            self.cache_freshness_source,
+        )
+
+        if all(value is None for value in observation_fields):
+            return self
+
+        if any(value is None for value in observation_fields):
+            raise ValueError("Cache observation must be complete")
+
+        if self.outcome != AttemptOutcome.DOWNLOAD_FAILED or self.http_status != 404:
+            raise ValueError("Cache observation requires an HTTP 404 download failure")
+
+        self.cache_expires_at = self.cache_expires_at.astimezone(UTC)
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_retry_backoff(self):
+        """Validate the classical retry delay component."""
+
+        if self.retry_backoff_seconds is None:
+            return self
+
+        if self.outcome not in (
+            AttemptOutcome.DOWNLOAD_FAILED,
+            AttemptOutcome.STORAGE_FAILED,
+        ):
+            raise ValueError("Retry backoff requires a technical failure")
+
+        if not self.retryable or self.retry_reason != "retry_scheduled":
+            raise ValueError("Retry backoff requires a scheduled retry")
+
+        if self.retry_delay_seconds is None or self.next_retry_at is None:
+            raise ValueError("Retry backoff requires scheduling information")
+
+        expected_delay = max(
+            self.retry_backoff_seconds,
+            self.retry_cache_delay_seconds or 0.0,
+        )
+
+        if self.retry_delay_seconds != expected_delay:
+            raise ValueError("Final retry delay must match the maximum component delay")
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_cache_retry_delay(self):
+        """Validate the cache-aware retry delay component."""
+
+        if self.retry_cache_delay_seconds is None:
+            return self
+
+        if (
+            self.outcome != AttemptOutcome.DOWNLOAD_FAILED
+            or self.http_status != 404
+            or self.error_code != "SOURCE_NOT_FOUND"
+        ):
+            raise ValueError("Cache retry delay requires a source-not-found failure")
+
+        if not self.retryable or self.retry_reason != "retry_scheduled":
+            raise ValueError("Cache retry delay requires a scheduled retry")
+
+        if self.retry_backoff_seconds is None:
+            raise ValueError("Cache retry delay requires a backoff component")
+
+        if (
+            self.cache_expires_at is None
+            or self.cache_age_seconds is None
+            or self.cache_freshness_lifetime_seconds is None
+            or self.cache_freshness_source is None
+        ):
+            raise ValueError("Cache retry delay requires a complete cache observation")
+
+        if self.cache_age_seconds >= self.cache_freshness_lifetime_seconds:
+            raise ValueError("Cache retry delay requires a fresh cache observation")
+
+        return self
+
+    @property
+    def cache_applied(self) -> bool:
+        """Whether HTTP cache freshness increased the retry delay."""
+
+        return (
+            self.retry_cache_delay_seconds is not None
+            and self.retry_backoff_seconds is not None
+            and self.retry_cache_delay_seconds > self.retry_backoff_seconds
+        )

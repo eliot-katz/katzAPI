@@ -4598,3 +4598,619 @@ def test_database_rejects_partial_retry_metadata(
 
     assert state[0] == "running"
     assert state[3] is None
+
+
+def get_cache_retry_state(repository, claim):
+    with repository._connect() as connection:
+        return connection.execute(
+            """
+            SELECT
+                retry_backoff_seconds,
+                retry_cache_delay_seconds,
+                cache_expires_at,
+                cache_age_seconds,
+                cache_freshness_lifetime_seconds,
+                cache_freshness_source,
+                retry_delay_seconds,
+                next_retry_at,
+                retry_reason,
+                retryable,
+                outcome
+            FROM ingestion.attempts
+            WHERE attempt_id = %s
+            """,
+            (claim.attempt_id,),
+        ).fetchone()
+
+
+def build_cache_retry_completion(claim, **overrides):
+    now = datetime.now(UTC)
+
+    values = {
+        "outcome": AttemptOutcome.DOWNLOAD_FAILED,
+        "retryable": True,
+        "http_status": 404,
+        "error_code": "SOURCE_NOT_FOUND",
+        "error_message": "Source archive is unavailable",
+        "error_category": "source_availability",
+        "failure_number": claim.failure_number,
+        "retry_reason": "retry_scheduled",
+        "retry_delay_seconds": 3030.0,
+        "next_retry_at": now + timedelta(seconds=3030),
+        "retry_backoff_seconds": 60.0,
+        "retry_cache_delay_seconds": 3030.0,
+        "cache_expires_at": now + timedelta(seconds=3000),
+        "cache_age_seconds": 600.0,
+        "cache_freshness_lifetime_seconds": 3600.0,
+        "cache_freshness_source": "max-age",
+    }
+
+    values.update(overrides)
+
+    return AttemptCompletion(**values)
+
+
+def get_cache_retry_file_state(repository, claim):
+    with repository._connect() as connection:
+        return connection.execute(
+            """
+            SELECT status, next_retry_at
+            FROM ingestion.files
+            WHERE file_id = %s
+                AND target_id = %s
+            """,
+            (claim.file_id, claim.target_id),
+        ).fetchone()
+
+
+def test_persist_cache_aware_retry(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = build_cache_retry_completion(claim)
+
+    repository.finish_attempt(claim, completion)
+
+    assert get_cache_retry_state(repository, claim) == (
+        60.0,
+        3030.0,
+        completion.cache_expires_at,
+        600.0,
+        3600.0,
+        "max-age",
+        3030.0,
+        completion.next_retry_at,
+        "retry_scheduled",
+        True,
+        "download_failed",
+    )
+
+    assert get_cache_retry_file_state(
+        repository,
+        claim,
+    ) == (
+        "retry_pending",
+        completion.next_retry_at,
+    )
+
+
+@pytest.mark.parametrize(
+    ("backoff", "cache_delay", "expected_delay"),
+    [
+        (60.0, 3030.0, 3030.0),
+        (240.0, 130.0, 240.0),
+        (60.0, 60.0, 60.0),
+    ],
+)
+def test_persist_retry_delay_components(
+    repository,
+    registered_file,
+    backoff,
+    cache_delay,
+    expected_delay,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    now = datetime.now(UTC)
+
+    completion = build_cache_retry_completion(
+        claim,
+        retry_backoff_seconds=backoff,
+        retry_cache_delay_seconds=cache_delay,
+        retry_delay_seconds=expected_delay,
+        next_retry_at=now + timedelta(seconds=expected_delay),
+        cache_expires_at=now + timedelta(seconds=cache_delay - 30),
+        cache_age_seconds=3600.0 - (cache_delay - 30),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    state = get_cache_retry_state(repository, claim)
+
+    assert state[0] == backoff
+    assert state[1] == cache_delay
+    assert state[6] == expected_delay
+    assert state[7] == completion.next_retry_at
+
+    assert get_cache_retry_file_state(
+        repository,
+        claim,
+    ) == (
+        "retry_pending",
+        completion.next_retry_at,
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error_code", "error_category", "http_status"),
+    [
+        (
+            AttemptOutcome.DOWNLOAD_FAILED,
+            "SOURCE_UNAVAILABLE",
+            "source_availability",
+            503,
+        ),
+        (
+            AttemptOutcome.STORAGE_FAILED,
+            "STORAGE_UNAVAILABLE",
+            "storage_availability",
+            503,
+        ),
+    ],
+)
+def test_persist_classical_backoff(
+    repository,
+    registered_file,
+    outcome,
+    error_code,
+    error_category,
+    http_status,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = AttemptCompletion(
+        outcome=outcome,
+        retryable=True,
+        http_status=http_status,
+        error_code=error_code,
+        error_message="Temporary service failure",
+        error_category=error_category,
+        failure_number=claim.failure_number,
+        retry_reason="retry_scheduled",
+        retry_delay_seconds=60.0,
+        retry_backoff_seconds=60.0,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    assert get_cache_retry_state(repository, claim) == (
+        60.0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        60.0,
+        completion.next_retry_at,
+        "retry_scheduled",
+        True,
+        outcome.value,
+    )
+
+
+@pytest.mark.parametrize(
+    "cache_age",
+    [600.0, 3600.0, 4000.0],
+)
+def test_persist_observation_without_cache_delay(
+    repository,
+    registered_file,
+    cache_age,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    now = datetime.now(UTC)
+
+    completion = build_cache_retry_completion(
+        claim,
+        retry_cache_delay_seconds=None,
+        retry_delay_seconds=60.0,
+        next_retry_at=now + timedelta(seconds=60),
+        cache_age_seconds=cache_age,
+        cache_expires_at=now
+        + timedelta(
+            seconds=max(0.0, 3600.0 - cache_age),
+        ),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    assert get_cache_retry_state(repository, claim) == (
+        60.0,
+        None,
+        completion.cache_expires_at,
+        cache_age,
+        3600.0,
+        "max-age",
+        60.0,
+        completion.next_retry_at,
+        "retry_scheduled",
+        True,
+        "download_failed",
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "non_retryable_error",
+        "retry_budget_exhausted",
+    ],
+)
+def test_persist_rejected_retry_with_cache_observation(
+    repository,
+    registered_file,
+    reason,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = build_cache_retry_completion(
+        claim,
+        retryable=False,
+        retry_reason=reason,
+        retry_delay_seconds=None,
+        next_retry_at=None,
+        retry_backoff_seconds=None,
+        retry_cache_delay_seconds=None,
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    assert get_cache_retry_state(repository, claim) == (
+        None,
+        None,
+        completion.cache_expires_at,
+        600.0,
+        3600.0,
+        "max-age",
+        None,
+        None,
+        reason,
+        False,
+        "download_failed",
+    )
+
+    assert get_cache_retry_file_state(
+        repository,
+        claim,
+    ) == (
+        "failed",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        AttemptOutcome.STORED,
+        AttemptOutcome.SKIPPED,
+    ],
+)
+def test_success_has_no_cache_retry_metadata(
+    repository,
+    registered_file,
+    outcome,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    repository.finish_attempt(
+        claim,
+        AttemptCompletion(outcome=outcome),
+    )
+
+    state = get_cache_retry_state(repository, claim)
+
+    assert state[:8] == (None,) * 8
+    assert state[8] is None
+    assert state[9] is False
+    assert state[10] == outcome.value
+
+
+def test_legacy_retry_has_no_cache_metadata(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = AttemptCompletion(
+        outcome=AttemptOutcome.DOWNLOAD_FAILED,
+        retryable=True,
+        http_status=404,
+        error_code="SOURCE_NOT_FOUND",
+        error_message="Source archive is unavailable",
+        error_category="source_availability",
+        failure_number=claim.failure_number,
+        retry_reason="retry_scheduled",
+        retry_delay_seconds=60.0,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    state = get_cache_retry_state(repository, claim)
+
+    assert state[:6] == (None,) * 6
+    assert state[6] == 60.0
+    assert state[7] == completion.next_retry_at
+
+
+@pytest.mark.parametrize(
+    "invalid_update",
+    [
+        "cache_expires_at = NULL",
+        "cache_age_seconds = NULL",
+        "cache_freshness_lifetime_seconds = NULL",
+        "cache_freshness_source = NULL",
+        "cache_age_seconds = -1",
+        "cache_age_seconds = 'NaN'::DOUBLE PRECISION",
+        "cache_age_seconds = 'Infinity'::DOUBLE PRECISION",
+        "cache_freshness_lifetime_seconds = -1",
+        "cache_freshness_lifetime_seconds = 'NaN'::DOUBLE PRECISION",
+        "cache_freshness_lifetime_seconds = 'Infinity'::DOUBLE PRECISION",
+        "cache_freshness_source = 'unknown'",
+        "cache_expires_at = 'infinity'::TIMESTAMPTZ",
+        "http_status = 503",
+        "http_status = NULL",
+    ],
+)
+def test_database_rejects_invalid_cache_observation(
+    repository,
+    registered_file,
+    invalid_update,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = build_cache_retry_completion(
+        claim,
+        retry_cache_delay_seconds=None,
+        retry_delay_seconds=60.0,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    initial_state = get_cache_retry_state(repository, claim)
+
+    with pytest.raises(CheckViolation) as exc_info:
+        with repository._connect() as connection:
+            connection.execute(
+                f"""
+                UPDATE ingestion.attempts
+                SET {invalid_update}
+                WHERE attempt_id = %s
+                """,
+                (claim.attempt_id,),
+            )
+
+    assert exc_info.value.diag.constraint_name == ("ck_ingestion_attempts_cache_observation")
+
+    assert (
+        get_cache_retry_state(
+            repository,
+            claim,
+        )
+        == initial_state
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid_update",
+    [
+        "retry_backoff_seconds = 0",
+        "retry_backoff_seconds = -1",
+        "retry_backoff_seconds = 'NaN'::DOUBLE PRECISION",
+        "retry_backoff_seconds = 'Infinity'::DOUBLE PRECISION",
+        "retry_backoff_seconds = 120",
+        "retry_delay_seconds = 120",
+    ],
+)
+def test_database_rejects_invalid_retry_backoff(
+    repository,
+    registered_file,
+    invalid_update,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = AttemptCompletion(
+        outcome=AttemptOutcome.DOWNLOAD_FAILED,
+        retryable=True,
+        http_status=503,
+        error_code="SOURCE_UNAVAILABLE",
+        error_message="Source temporarily unavailable",
+        error_category="source_availability",
+        failure_number=claim.failure_number,
+        retry_reason="retry_scheduled",
+        retry_delay_seconds=60.0,
+        retry_backoff_seconds=60.0,
+        next_retry_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    repository.finish_attempt(claim, completion)
+
+    initial_state = get_cache_retry_state(repository, claim)
+
+    with pytest.raises(CheckViolation) as exc_info:
+        with repository._connect() as connection:
+            connection.execute(
+                f"""
+                UPDATE ingestion.attempts
+                SET {invalid_update}
+                WHERE attempt_id = %s
+                """,
+                (claim.attempt_id,),
+            )
+
+    assert exc_info.value.diag.constraint_name == ("ck_ingestion_attempts_retry_backoff")
+
+    assert (
+        get_cache_retry_state(
+            repository,
+            claim,
+        )
+        == initial_state
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid_update",
+    [
+        """
+        retry_cache_delay_seconds = 0,
+        retry_delay_seconds = 60
+        """,
+        """
+        retry_cache_delay_seconds = -1,
+        retry_delay_seconds = 60
+        """,
+        "retry_backoff_seconds = NULL",
+        "error_code = 'SOURCE_UNAVAILABLE'",
+        "cache_age_seconds = 3600",
+        "cache_age_seconds = 4000",
+        """
+        cache_expires_at = NULL,
+        cache_age_seconds = NULL,
+        cache_freshness_lifetime_seconds = NULL,
+        cache_freshness_source = NULL
+        """,
+    ],
+)
+def test_database_rejects_invalid_cache_retry_delay(
+    repository,
+    registered_file,
+    invalid_update,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = build_cache_retry_completion(claim)
+
+    repository.finish_attempt(claim, completion)
+
+    initial_state = get_cache_retry_state(repository, claim)
+
+    with pytest.raises(CheckViolation) as exc_info:
+        with repository._connect() as connection:
+            connection.execute(
+                f"""
+                UPDATE ingestion.attempts
+                SET {invalid_update}
+                WHERE attempt_id = %s
+                """,
+                (claim.attempt_id,),
+            )
+
+    assert exc_info.value.diag.constraint_name == ("ck_ingestion_attempts_cache_retry_delay")
+
+    assert (
+        get_cache_retry_state(
+            repository,
+            claim,
+        )
+        == initial_state
+    )
+
+
+def test_cache_retry_persistence_rolls_back(
+    repository,
+    registered_file,
+):
+    claim = claim_registered_file(
+        repository,
+        registered_file,
+    )
+
+    completion = build_cache_retry_completion(claim)
+
+    invalid_completion = completion.model_copy(
+        update={
+            "cache_age_seconds": -1.0,
+        },
+    )
+
+    initial_attempt_state = get_cache_retry_state(
+        repository,
+        claim,
+    )
+
+    initial_file_state = get_cache_retry_file_state(
+        repository,
+        claim,
+    )
+
+    with pytest.raises(CheckViolation):
+        repository.finish_attempt(
+            claim,
+            invalid_completion,
+        )
+
+    assert (
+        get_cache_retry_state(
+            repository,
+            claim,
+        )
+        == initial_attempt_state
+    )
+
+    assert (
+        get_cache_retry_file_state(
+            repository,
+            claim,
+        )
+        == initial_file_state
+    )
+
+    assert initial_attempt_state[10] == "running"
+    assert initial_file_state[0] == "in_progress"
+
+    # The valid completion must still succeed after rollback.
+    repository.finish_attempt(claim, completion)
+
+    assert get_cache_retry_file_state(
+        repository,
+        claim,
+    ) == (
+        "retry_pending",
+        completion.next_retry_at,
+    )
