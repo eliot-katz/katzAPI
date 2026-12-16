@@ -32,6 +32,7 @@ from services.ingestion.reliability.error_classifier import (
     ErrorCategory,
     ErrorCode,
 )
+from services.ingestion.reliability.http_cache import parse_http_cache
 from services.ingestion.reliability.retry_policy import (
     RetryPolicy,
     RetryReason,
@@ -63,11 +64,15 @@ def orchestrator():
         storage=Mock(),
         repository=repository,
         settings=IngestionSettings(
+            _env_file=None,
             retry_max_failures=10,
             retry_initial_delay_seconds=60,
             retry_max_delay_seconds=3600,
             retry_backoff_factor=2.0,
             retry_jitter_ratio=0.0,
+            retry_cache_aware_enabled=True,
+            retry_cache_safety_margin_seconds=30,
+            retry_cache_max_delay_seconds=86400,
         ),
         target=IngestionTarget("local", "dev", "bronze"),
     )
@@ -1922,3 +1927,584 @@ def test_orchestrator_accepts_custom_retry_dependencies(
 
     assert custom_orchestrator.error_classifier is classifier
     assert custom_orchestrator.retry_policy is policy
+
+
+# Cache-aware retry integration
+
+
+CACHE_TEST_NOW = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen_retry_clock(monkeypatch):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return CACHE_TEST_NOW.replace(tzinfo=None)
+
+            return CACHE_TEST_NOW.astimezone(tz)
+
+    monkeypatch.setattr(
+        "services.ingestion.orchestration.orchestrator.datetime",
+        FrozenDatetime,
+    )
+
+    return CACHE_TEST_NOW
+
+
+def make_cache_observation(
+    *,
+    age=600,
+    max_age=3600,
+    elapsed=0,
+):
+    cache_info = parse_http_cache(
+        {
+            "Cache-Control": f"public, max-age={max_age}",
+            "Age": str(age),
+        },
+        received_at=(CACHE_TEST_NOW - timedelta(seconds=elapsed)),
+    )
+
+    assert cache_info is not None
+
+    return cache_info
+
+
+def assert_no_cache_observation(completion):
+    assert completion.cache_expires_at is None
+    assert completion.cache_age_seconds is None
+    assert completion.cache_freshness_lifetime_seconds is None
+    assert completion.cache_freshness_source is None
+
+
+def assert_cache_observation(completion, cache_info):
+    assert completion.cache_expires_at == cache_info.expires_at
+    assert completion.cache_age_seconds == cache_info.age_seconds
+
+    assert completion.cache_freshness_lifetime_seconds == cache_info.freshness_lifetime_seconds
+
+    assert completion.cache_freshness_source == cache_info.source.value
+
+
+@pytest.mark.parametrize(
+    (
+        "age",
+        "elapsed",
+        "failure_number",
+        "expected_backoff",
+        "expected_cache_delay",
+        "expected_final_delay",
+        "expected_cache_applied",
+    ),
+    [
+        (600, 0, 1, 60.0, 3030.0, 3030.0, True),
+        (3500, 0, 3, 240.0, 130.0, 240.0, False),
+        (3570, 0, 1, 60.0, 60.0, 60.0, False),
+        (3600, 0, 1, 60.0, None, 60.0, False),
+        (4000, 0, 1, 60.0, None, 60.0, False),
+        (600, 3000, 1, 60.0, None, 60.0, False),
+        (600, 120, 1, 60.0, 2910.0, 2910.0, True),
+    ],
+    ids=[
+        "cache-dominant",
+        "backoff-dominant",
+        "equal-delays",
+        "cache-expired-at-reception",
+        "cache-stale-at-reception",
+        "cache-expired-before-decision",
+        "elapsed-time-subtracted",
+    ],
+)
+def test_process_cache_aware_download_failure(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+    age,
+    elapsed,
+    failure_number,
+    expected_backoff,
+    expected_cache_delay,
+    expected_final_delay,
+    expected_cache_applied,
+):
+    context, original_claim, _ = processing_context
+
+    claim = AttemptClaim.model_validate(
+        {
+            **original_claim.model_dump(),
+            "attempt_number": failure_number,
+            "previous_failure_count": failure_number - 1,
+        }
+    )
+
+    orchestrator.repository.claim_file.return_value = claim
+
+    cache_info = make_cache_observation(
+        age=age,
+        elapsed=elapsed,
+    )
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "HTTP 404",
+        http_status=404,
+        cache_info=cache_info,
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+    assert context.failed_count == 1
+    assert context.processed_count == 1
+
+    orchestrator.repository.finish_attempt.assert_called_once()
+
+    saved_claim, completion = orchestrator.repository.finish_attempt.call_args.args
+
+    assert saved_claim == claim
+
+    assert completion.outcome == AttemptOutcome.DOWNLOAD_FAILED
+    assert completion.http_status == 404
+    assert completion.error_code == ErrorCode.SOURCE_NOT_FOUND
+    assert completion.error_category == ErrorCategory.SOURCE_AVAILABILITY
+    assert completion.failure_number == failure_number
+
+    assert completion.retryable is True
+    assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+
+    assert completion.retry_backoff_seconds == expected_backoff
+    assert completion.retry_cache_delay_seconds == expected_cache_delay
+    assert completion.retry_delay_seconds == expected_final_delay
+
+    assert completion.cache_applied is expected_cache_applied
+
+    assert completion.next_retry_at == (
+        frozen_retry_clock + timedelta(seconds=expected_final_delay)
+    )
+
+    assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+    assert_cache_observation(completion, cache_info)
+
+    orchestrator.storage.store.assert_not_called()
+
+
+def test_disabled_cache_policy_preserves_observation(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+):
+    context, _, _ = processing_context
+
+    orchestrator.settings.retry_cache_aware_enabled = False
+
+    orchestrator.retry_policy = RetryPolicy(orchestrator.settings)
+
+    cache_info = make_cache_observation()
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "HTTP 404",
+        http_status=404,
+        cache_info=cache_info,
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.retryable is True
+    assert completion.retry_backoff_seconds == 60.0
+    assert completion.retry_cache_delay_seconds is None
+    assert completion.retry_delay_seconds == 60.0
+    assert completion.cache_applied is False
+
+    assert completion.next_retry_at == (frozen_retry_clock + timedelta(seconds=60))
+
+    assert_cache_observation(completion, cache_info)
+
+
+def test_exhausted_retry_budget_preserves_cache_observation(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+):
+    context, original_claim, _ = processing_context
+
+    claim = AttemptClaim.model_validate(
+        {
+            **original_claim.model_dump(),
+            "attempt_number": 15,
+            "previous_failure_count": 9,
+        }
+    )
+
+    orchestrator.repository.claim_file.return_value = claim
+
+    cache_info = make_cache_observation()
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "HTTP 404",
+        http_status=404,
+        cache_info=cache_info,
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.failure_number == 10
+    assert completion.retryable is False
+    assert completion.retry_reason == RetryReason.RETRY_BUDGET_EXHAUSTED
+
+    assert completion.retry_backoff_seconds is None
+    assert completion.retry_cache_delay_seconds is None
+    assert completion.retry_delay_seconds is None
+    assert completion.next_retry_at is None
+
+    assert completion.cache_applied is False
+    assert completion.file_status == PersistentFileStatus.FAILED
+
+    assert_cache_observation(completion, cache_info)
+
+
+@pytest.mark.parametrize(
+    ("http_status", "with_cache", "expected_backoff"),
+    [
+        (404, False, 60.0),
+        (408, True, 60.0),
+        (429, True, 60.0),
+        (503, True, 60.0),
+        (400, True, None),
+        (403, True, None),
+    ],
+)
+def test_download_failure_without_persistable_cache(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+    http_status,
+    with_cache,
+    expected_backoff,
+):
+    context, _, _ = processing_context
+
+    cache_info = make_cache_observation() if with_cache else None
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        f"HTTP {http_status}",
+        http_status=http_status,
+        cache_info=cache_info,
+    )
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.outcome == AttemptOutcome.DOWNLOAD_FAILED
+    assert completion.http_status == http_status
+
+    assert completion.retry_backoff_seconds == expected_backoff
+    assert completion.retry_delay_seconds == expected_backoff
+    assert completion.retry_cache_delay_seconds is None
+    assert completion.cache_applied is False
+
+    assert_no_cache_observation(completion)
+
+    if expected_backoff is not None:
+        assert completion.retryable is True
+        assert completion.retry_reason == RetryReason.RETRY_SCHEDULED
+
+        assert completion.next_retry_at == (
+            frozen_retry_clock + timedelta(seconds=expected_backoff)
+        )
+
+        assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+    else:
+        assert completion.retryable is False
+        assert completion.retry_reason == RetryReason.NON_RETRYABLE_ERROR
+        assert completion.next_retry_at is None
+        assert completion.file_status == PersistentFileStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_backoff"),
+    [
+        (
+            StorageError(
+                "Storage unavailable",
+                http_status=503,
+                provider_code="ServiceUnavailable",
+            ),
+            60.0,
+        ),
+        (
+            StorageError(
+                "Access denied",
+                http_status=403,
+                provider_code="AccessDenied",
+            ),
+            None,
+        ),
+        (
+            StorageConflictError("Object conflict"),
+            None,
+        ),
+    ],
+)
+def test_storage_failure_has_no_http_cache_observation(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+    error,
+    expected_backoff,
+):
+    context, _, archive_path = processing_context
+
+    orchestrator.storage.store.side_effect = error
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+    assert archive_path.exists()
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.outcome == AttemptOutcome.STORAGE_FAILED
+
+    assert completion.retry_backoff_seconds == expected_backoff
+    assert completion.retry_delay_seconds == expected_backoff
+    assert completion.retry_cache_delay_seconds is None
+    assert completion.cache_applied is False
+
+    assert_no_cache_observation(completion)
+
+    if expected_backoff is not None:
+        assert completion.retryable is True
+
+        assert completion.next_retry_at == (
+            frozen_retry_clock + timedelta(seconds=expected_backoff)
+        )
+
+        assert completion.file_status == PersistentFileStatus.RETRY_PENDING
+
+    else:
+        assert completion.retryable is False
+        assert completion.next_retry_at is None
+        assert completion.file_status == PersistentFileStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    ("age", "expected_cache_applied", "expected_cache_delay"),
+    [
+        (600, True, 3030.0),
+        (3599, False, 31.0),
+        (3600, False, None),
+    ],
+)
+def test_cache_aware_failure_logging(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+    caplog,
+    age,
+    expected_cache_applied,
+    expected_cache_delay,
+):
+    context, claim, _ = processing_context
+
+    cache_info = make_cache_observation(age=age)
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "HTTP 404",
+        http_status=404,
+        cache_info=cache_info,
+    )
+
+    caplog.clear()
+
+    def finish_attempt(saved_claim, completion):
+        assert saved_claim == claim
+        assert "Attempt failure persisted:" not in caplog.text
+
+    orchestrator.repository.finish_attempt.side_effect = finish_attempt
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome.FAILED
+
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Attempt failure persisted:")
+    ]
+
+    assert len(records) == 1
+
+    message = records[0]
+
+    expected_final_delay = max(
+        60.0,
+        expected_cache_delay or 0.0,
+    )
+
+    expected_next_retry = frozen_retry_clock + timedelta(seconds=expected_final_delay)
+
+    assert f"run_id={claim.run_id}" in message
+    assert f"file_id={claim.file_id}" in message
+
+    assert "error_code=SOURCE_NOT_FOUND" in message
+    assert "http_status=404" in message
+    assert "retry_reason=retry_scheduled" in message
+
+    assert "retry_backoff_seconds=60.0" in message
+
+    assert f"retry_cache_delay_seconds={expected_cache_delay}" in message
+
+    assert f"retry_delay_seconds={expected_final_delay}" in message
+
+    assert f"cache_applied={expected_cache_applied}" in message
+    assert f"cache_age_seconds={float(age)}" in message
+
+    assert "cache_freshness_lifetime_seconds=3600.0" in message
+    assert "cache_freshness_source=max-age" in message
+
+    assert f"cache_expires_at={cache_info.expires_at}" in message
+    assert f"next_retry_at={expected_next_retry}" in message
+
+    assert "file_status=retry_pending" in message
+
+
+def test_failed_cache_decision_persistence_is_not_logged_as_success(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    frozen_retry_clock,
+    caplog,
+):
+    context, _, _ = processing_context
+
+    orchestrator.collector.download.side_effect = DownloadError(
+        "HTTP 404",
+        http_status=404,
+        cache_info=make_cache_observation(),
+    )
+
+    orchestrator.repository.finish_attempt.side_effect = RepositoryError("Database unavailable")
+
+    caplog.clear()
+
+    with pytest.raises(
+        RepositoryError,
+        match="Database unavailable",
+    ):
+        orchestrator.process_file(
+            context,
+            source_file,
+        )
+
+    orchestrator.repository.finish_attempt.assert_called_once()
+
+    assert context.processed_count == 0
+    assert context.failed_count == 0
+
+    assert "Attempt failure persisted:" not in caplog.text
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.retry_cache_delay_seconds == 3030.0
+    assert completion.cache_applied is True
+
+
+@pytest.mark.parametrize(
+    ("already_exists", "store_result", "expected_outcome"),
+    [
+        (False, True, AttemptOutcome.STORED),
+        (True, True, AttemptOutcome.SKIPPED),
+        (False, False, AttemptOutcome.SKIPPED),
+    ],
+    ids=[
+        "new-archive",
+        "existing-archive",
+        "concurrent-upload",
+    ],
+)
+def test_successful_attempt_has_no_cache_retry_metadata(
+    orchestrator,
+    source_file,
+    processing_context,
+    attempt_heartbeat,
+    caplog,
+    already_exists,
+    store_result,
+    expected_outcome,
+):
+    context, _, _ = processing_context
+
+    orchestrator.storage.exists.return_value = already_exists
+    orchestrator.storage.store.return_value = store_result
+
+    caplog.clear()
+
+    result = orchestrator.process_file(
+        context,
+        source_file,
+    )
+
+    assert result == FileProcessingOutcome(expected_outcome.value)
+
+    completion = orchestrator.repository.finish_attempt.call_args.args[1]
+
+    assert completion.outcome == expected_outcome
+    assert completion.successful is True
+    assert completion.retryable is False
+
+    assert completion.retry_reason is None
+    assert completion.retry_delay_seconds is None
+    assert completion.retry_backoff_seconds is None
+    assert completion.retry_cache_delay_seconds is None
+    assert completion.next_retry_at is None
+
+    assert completion.cache_applied is False
+
+    assert_no_cache_observation(completion)
+
+    assert "Attempt failure persisted:" not in caplog.text

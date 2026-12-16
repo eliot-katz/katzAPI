@@ -297,7 +297,7 @@ class IngestionOrchestrator:
         error: DownloadError | StorageError,
         claim: AttemptClaim,
     ) -> AttemptCompletion:
-        """Classify a failure and evaluate its retry decision."""
+        """Classify a failure and preserve its retry decision and cache observation."""
 
         classified_error = self.error_classifier.classify(error)
 
@@ -313,6 +313,14 @@ class IngestionOrchestrator:
             else AttemptOutcome.STORAGE_FAILED
         )
 
+        # Cache observations are currently persisted only for
+        # HTTP 404 responses received during source downloads.
+        cache_info = (
+            classified_error.cache_info
+            if (outcome == AttemptOutcome.DOWNLOAD_FAILED and classified_error.http_status == 404)
+            else None
+        )
+
         return AttemptCompletion(
             outcome=outcome,
             retryable=decision.should_retry,
@@ -324,6 +332,14 @@ class IngestionOrchestrator:
             failure_number=decision.failure_count,
             retry_reason=decision.reason.value,
             retry_delay_seconds=decision.delay_seconds,
+            retry_backoff_seconds=decision.backoff_delay_seconds,
+            retry_cache_delay_seconds=decision.cache_delay_seconds,
+            cache_expires_at=(cache_info.expires_at if cache_info is not None else None),
+            cache_age_seconds=(cache_info.age_seconds if cache_info is not None else None),
+            cache_freshness_lifetime_seconds=(
+                cache_info.freshness_lifetime_seconds if cache_info is not None else None
+            ),
+            cache_freshness_source=(cache_info.source.value if cache_info is not None else None),
         )
 
     def _execute_attempt(
@@ -640,6 +656,8 @@ class IngestionOrchestrator:
     ) -> None:
         """Log a successfully persisted failure decision."""
 
+        cache_applied = completion.cache_applied
+
         logger.warning(
             "Attempt failure persisted: "
             "run_id=%s target=%s file_id=%s "
@@ -647,7 +665,15 @@ class IngestionOrchestrator:
             "failure_number=%s category=%s "
             "error_code=%s http_status=%s "
             "retryable=%s retry_reason=%s "
-            "retry_delay_seconds=%s next_retry_at=%s "
+            "retry_backoff_seconds=%s "
+            "retry_cache_delay_seconds=%s "
+            "retry_delay_seconds=%s "
+            "cache_applied=%s "
+            "cache_age_seconds=%s "
+            "cache_freshness_lifetime_seconds=%s "
+            "cache_freshness_source=%s "
+            "cache_expires_at=%s "
+            "next_retry_at=%s "
             "file_status=%s",
             claim.run_id,
             claim.target_id,
@@ -660,7 +686,14 @@ class IngestionOrchestrator:
             completion.http_status,
             completion.retryable,
             completion.retry_reason,
+            completion.retry_backoff_seconds,
+            completion.retry_cache_delay_seconds,
             completion.retry_delay_seconds,
+            cache_applied,
+            completion.cache_age_seconds,
+            completion.cache_freshness_lifetime_seconds,
+            completion.cache_freshness_source,
+            completion.cache_expires_at,
             completion.next_retry_at,
             completion.file_status.value,
         )
