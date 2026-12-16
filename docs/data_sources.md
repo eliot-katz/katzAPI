@@ -675,6 +675,14 @@ Cross-source joins should preserve provenance and uncertainty.
 
 Deterministic statistical observations, automatically coded media records, and model-generated interpretations must remain distinguishable.
 
+## Historical Manifest Investigation
+
+A complete GDELT historical manifest snapshot was analyzed
+on 2026-12-16 to establish historical discovery requirements,
+publication completeness, archive volume and backfill limits.
+
+See [GDELT Historical Manifest Analysis](ingestion/gdelt-historical-manifest-analysis.md).
+
 ## 25. Next Source Integration Milestones
 
 The next GDELT reliability milestones are:
